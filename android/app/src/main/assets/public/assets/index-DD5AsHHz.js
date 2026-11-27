@@ -12857,6 +12857,75 @@ function ConfigureScreen({ form, maxCores, telemetry, isRunning, onLabelChange, 
 		})]
 	});
 }
+/**
+* Computes an exact [0, 1] fraction using BigInt fixed-point scaling,
+* safe for arbitrary 256-bit ranges without Number overflow.
+*/
+function computeBigIntProgressFraction(checked, total) {
+	if (total <= 0n || checked <= 0n) return 0;
+	if (checked >= total) return 1;
+	const scaled = checked * 1000000n / total;
+	return Math.max(0, Math.min(1, Number(scaled) / 1e6));
+}
+/**
+* Formats exact percentage progress cleanly for both small ranges (e.g. "48.25%")
+* and massive ranges (e.g. "0.0001%" or "< 0.0001%").
+*/
+function formatExactProgressPercent(checked, total) {
+	if (total <= 0n || checked <= 0n) return "0.00%";
+	if (checked >= total) return "100.00%";
+	const scaled = checked * 100000000n / total;
+	if (scaled === 0n) return "< 0.0001%";
+	if (scaled < 10000n) {
+		const whole = scaled / 1000000n;
+		const frac = scaled % 1000000n / 100n;
+		return `${whole.toString()}.${frac.toString().padStart(4, "0")}%`;
+	}
+	const hundredths = scaled / 10000n;
+	const whole = hundredths / 100n;
+	const frac = hundredths % 100n;
+	return `${whole.toString()}.${frac.toString().padStart(2, "0")}%`;
+}
+/**
+* Normalizes a scalar key inside [startKey, endKey] to [0, 1] using BigInt scaling.
+*/
+function computeNormalizedPosition(key, startKey, endKey) {
+	if (endKey <= startKey) return 0;
+	if (key <= startKey) return 0;
+	if (key >= endKey) return 1;
+	const span = endKey - startKey;
+	const scaled = (key - startKey) * 10000n / span;
+	return Math.max(0, Math.min(1, Number(scaled) / 1e4));
+}
+/**
+* Maps an inclusive key range [fromKey, toKey] inside [startKey, endKey]
+* to inclusive bucket indices [startBucket, endBucket] in [0, bucketCount - 1].
+*/
+function computeKeyspaceBucketRange(fromKey, toKey, startKey, endKey, bucketCount = 100) {
+	if (bucketCount <= 1 || endKey <= startKey) return [0, 0];
+	const lo = fromKey < toKey ? fromKey : toKey;
+	const hi = fromKey < toKey ? toKey : fromKey;
+	const clampedLo = lo < startKey ? startKey : lo > endKey ? endKey : lo;
+	const clampedHi = hi < startKey ? startKey : hi > endKey ? endKey : hi;
+	const span = endKey - startKey + 1n;
+	const bCount = BigInt(bucketCount);
+	let b0 = Number((clampedLo - startKey) * bCount / span);
+	let b1 = Number((clampedHi - startKey) * bCount / span);
+	if (b0 < 0) b0 = 0;
+	if (b0 >= bucketCount) b0 = bucketCount - 1;
+	if (b1 < b0) b1 = b0;
+	if (b1 >= bucketCount) b1 = bucketCount - 1;
+	return [b0, b1];
+}
+/**
+* Formats key scanning rate cleanly across K/s and M/s ranges.
+*/
+function formatThroughput(keysPerSecond) {
+	const safe = Number.isFinite(keysPerSecond) && keysPerSecond > 0 ? keysPerSecond : 0;
+	if (safe >= 1e6) return `${(safe / 1e6).toFixed(2)} M/s`;
+	if (safe >= 1e3) return `${(safe / 1e3).toFixed(1)} K/s`;
+	return `${Math.round(safe).toLocaleString()} keys/s`;
+}
 // src/components/DashboardScreen.tsx
 function formatDuration(millis) {
 	const totalSec = Math.floor(millis / 1e3);
@@ -13211,9 +13280,9 @@ function DashboardScreen({ session, form, maxCores, foundKeysCount, savedCheckpo
 										className: "h-3.5 w-3.5 text-slate-400",
 										"aria-hidden": "true"
 									})]
-								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 									className: "mt-1 block font-mono text-base font-bold text-slate-900 tabular-nums md:text-lg dark:text-slate-100",
-									children: [Math.round(session.keysPerSecond).toLocaleString(), " k/s"]
+									children: formatThroughput(session.keysPerSecond)
 								})]
 							}),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -13402,12 +13471,23 @@ function DashboardScreen({ session, form, maxCores, foundKeysCount, savedCheckpo
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Cpu, {
 								className: "h-3.5 w-3.5",
 								"aria-hidden": "true"
-							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [session.telemetry.cpuCores, " CPU threads"] })]
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
+								session.telemetry.cpuCores,
+								" cores",
+								session.telemetry.abi ? ` · ${session.telemetry.abi}` : ""
+							] })]
 						})]
 					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
 						className: "mt-2 text-xs text-slate-600 dark:text-slate-400",
 						children: [
-							"2048-key Montgomery Batch Affine · Background WakeLock + status notification active during Android scans.",
+							session.telemetry.engineTier || "Multi-Core Batch Affine",
+							" ·",
+							" ",
+							session.telemetry.recommendedBatchSize ?? 2048,
+							"-key Montgomery batch",
+							session.telemetry.hasArmCryptoSha2 ? " · ARMv8 HW SHA-256 active" : "",
+							".",
+							session.telemetry.totalRamMb ? ` ${(session.telemetry.totalRamMb / 1024).toFixed(1)} GB RAM.` : "",
 							session.telemetry.batteryPercent !== null ? ` Battery ${session.telemetry.batteryPercent}%${session.telemetry.isCharging ? " (Charging)" : ""}.` : "",
 							session.telemetry.webGpuSupported ? ` WebGPU ready (${session.telemetry.webGpuAdapter || "GPU"}).` : ""
 						]
@@ -14538,7 +14618,7 @@ var hexes = /* @__PURE__ */ Array.from({ length: 256 }, (_, i) => i.toString(16)
 * bytesToHex(Uint8Array.from([0xca, 0xfe, 0x01, 0x23])); // 'cafe0123'
 * ```
 */
-function bytesToHex$1(bytes) {
+function bytesToHex$2(bytes) {
 	abytes$1(bytes);
 	if (hasHexBuiltin) return bytes.toHex();
 	let hex = "";
@@ -14880,7 +14960,7 @@ var SHA256_IV = /* @__PURE__ */ Uint32Array.from([
 * SHA-224 / SHA-256 round constants from RFC 6234 §5.1: the first 32 bits
 * of the cube roots of the first 64 primes (2..311).
 */
-var SHA256_K = /* @__PURE__ */ Uint32Array.from([
+var SHA256_K$1 = /* @__PURE__ */ Uint32Array.from([
 	0x428a2f98,
 	0x71374491,
 	0xb5c0fbcf,
@@ -15008,7 +15088,7 @@ var SHA2_32B = class extends HashMD {
 		let { A, B, C, D, E, F, G, H } = this;
 		for (let i = 0; i < 64; i++) {
 			const sigma1 = rotr(E, 6) ^ rotr(E, 11) ^ rotr(E, 25);
-			const T1 = H + sigma1 + Chi(E, F, G) + SHA256_K[i] + SHA256_W[i] | 0;
+			const T1 = H + sigma1 + Chi(E, F, G) + SHA256_K$1[i] + SHA256_W[i] | 0;
 			const T2 = (rotr(A, 2) ^ rotr(A, 13) ^ rotr(A, 22)) + Maj(A, B, C) | 0;
 			H = G;
 			G = F;
@@ -15177,7 +15257,7 @@ function afunction(value, title) {
 * bytesToHex(Uint8Array.of(1, 2, 3));
 * ```
 */
-var bytesToHex = bytesToHex$1;
+var bytesToHex$1 = bytesToHex$2;
 /**
 * Concatenates byte arrays.
 * @param arrays - Byte arrays to join.
@@ -15336,7 +15416,7 @@ function hexToNumber(hex) {
 * ```
 */
 function bytesToNumberBE(bytes) {
-	return hexToNumber(bytesToHex$1(bytes));
+	return hexToNumber(bytesToHex$2(bytes));
 }
 /**
 * Parses little-endian bytes into bigint.
@@ -15351,7 +15431,7 @@ function bytesToNumberBE(bytes) {
 * ```
 */
 function bytesToNumberLE(bytes) {
-	return hexToNumber(bytesToHex$1(copyBytes(abytes$1(bytes)).reverse()));
+	return hexToNumber(bytesToHex$2(copyBytes(abytes$1(bytes)).reverse()));
 }
 /**
 * Encodes a bigint into fixed-length big-endian bytes.
@@ -17496,7 +17576,7 @@ function weierstrass(params, extraOpts = {}) {
 			return encodePoint(Point, this, isCompressed);
 		}
 		toHex(isCompressed = true) {
-			return bytesToHex(this.toBytes(isCompressed));
+			return bytesToHex$1(this.toBytes(isCompressed));
 		}
 		toString() {
 			return `<Point ${this.is0() ? "ZERO" : this.toHex()}>`;
@@ -17787,7 +17867,7 @@ function ecdsa(Point, hash, ecdsaOpts = {}) {
 			return concatBytes(rb, sb);
 		}
 		toHex(format) {
-			return bytesToHex(this.toBytes(format));
+			return bytesToHex$1(this.toBytes(format));
 		}
 	}
 	Object.freeze(Signature.prototype);
@@ -19504,66 +19584,6 @@ function generatePermutationSeedHex() {
 	for (let i = 0; i < 8; i++) hex += bytes[i].toString(16).padStart(2, "0");
 	return hex;
 }
-/**
-* Computes an exact [0, 1] fraction using BigInt fixed-point scaling,
-* safe for arbitrary 256-bit ranges without Number overflow.
-*/
-function computeBigIntProgressFraction(checked, total) {
-	if (total <= 0n || checked <= 0n) return 0;
-	if (checked >= total) return 1;
-	const scaled = checked * 1000000n / total;
-	return Math.max(0, Math.min(1, Number(scaled) / 1e6));
-}
-/**
-* Formats exact percentage progress cleanly for both small ranges (e.g. "48.25%")
-* and massive ranges (e.g. "0.0001%" or "< 0.0001%").
-*/
-function formatExactProgressPercent(checked, total) {
-	if (total <= 0n || checked <= 0n) return "0.00%";
-	if (checked >= total) return "100.00%";
-	const scaled = checked * 100000000n / total;
-	if (scaled === 0n) return "< 0.0001%";
-	if (scaled < 10000n) {
-		const whole = scaled / 1000000n;
-		const frac = scaled % 1000000n / 100n;
-		return `${whole.toString()}.${frac.toString().padStart(4, "0")}%`;
-	}
-	const hundredths = scaled / 10000n;
-	const whole = hundredths / 100n;
-	const frac = hundredths % 100n;
-	return `${whole.toString()}.${frac.toString().padStart(2, "0")}%`;
-}
-/**
-* Normalizes a scalar key inside [startKey, endKey] to [0, 1] using BigInt scaling.
-*/
-function computeNormalizedPosition(key, startKey, endKey) {
-	if (endKey <= startKey) return 0;
-	if (key <= startKey) return 0;
-	if (key >= endKey) return 1;
-	const span = endKey - startKey;
-	const scaled = (key - startKey) * 10000n / span;
-	return Math.max(0, Math.min(1, Number(scaled) / 1e4));
-}
-/**
-* Maps an inclusive key range [fromKey, toKey] inside [startKey, endKey]
-* to inclusive bucket indices [startBucket, endBucket] in [0, bucketCount - 1].
-*/
-function computeKeyspaceBucketRange(fromKey, toKey, startKey, endKey, bucketCount = 100) {
-	if (bucketCount <= 1 || endKey <= startKey) return [0, 0];
-	const lo = fromKey < toKey ? fromKey : toKey;
-	const hi = fromKey < toKey ? toKey : fromKey;
-	const clampedLo = lo < startKey ? startKey : lo > endKey ? endKey : lo;
-	const clampedHi = hi < startKey ? startKey : hi > endKey ? endKey : hi;
-	const span = endKey - startKey + 1n;
-	const bCount = BigInt(bucketCount);
-	let b0 = Number((clampedLo - startKey) * bCount / span);
-	let b1 = Number((clampedHi - startKey) * bCount / span);
-	if (b0 < 0) b0 = 0;
-	if (b0 >= bucketCount) b0 = bucketCount - 1;
-	if (b1 < b0) b1 = b0;
-	if (b1 >= bucketCount) b1 = bucketCount - 1;
-	return [b0, b1];
-}
 // src/domain/checkpoint.ts
 /**
 * Reconstructs remaining key slices when resuming a saved ScanCheckpoint.
@@ -20178,6 +20198,66 @@ function isNativeAndroid() {
 		return false;
 	}
 }
+async function getDeviceHardwareProfile() {
+	if (!isNativeAndroid()) return null;
+	try {
+		return await NativeScanner.getDeviceHardwareProfile();
+	} catch {
+		return null;
+	}
+}
+async function startNativeScanEngine(payload) {
+	if (!isNativeAndroid()) return {
+		started: false,
+		reason: "not_native_android"
+	};
+	try {
+		return await NativeScanner.startNativeScan(payload);
+	} catch (err) {
+		return {
+			started: false,
+			reason: err instanceof Error ? err.message : "native_call_failed"
+		};
+	}
+}
+async function getNativeScanSnapshot() {
+	if (!isNativeAndroid()) return null;
+	try {
+		const res = await NativeScanner.getNativeScanSnapshot();
+		if (!res?.json) return null;
+		return JSON.parse(res.json);
+	} catch {
+		return null;
+	}
+}
+async function stopNativeScanEngine() {
+	if (!isNativeAndroid()) return;
+	try {
+		await NativeScanner.stopNativeScan();
+	} catch {}
+}
+async function subscribeNativeMatch(onMatch) {
+	if (!isNativeAndroid()) return () => {};
+	try {
+		const handle = await NativeScanner.addListener("nativeMatch", onMatch);
+		return () => {
+			handle.remove().catch(() => {});
+		};
+	} catch {
+		return () => {};
+	}
+}
+async function subscribeNativeComplete(onComplete) {
+	if (!isNativeAndroid()) return () => {};
+	try {
+		const handle = await NativeScanner.addListener("nativeComplete", onComplete);
+		return () => {
+			handle.remove().catch(() => {});
+		};
+	} catch {
+		return () => {};
+	}
+}
 async function startNativeForegroundScan(payload) {
 	if (!isNativeAndroid()) return;
 	try {
@@ -20660,7 +20740,420 @@ async function hydrateDurableState() {
 		checkpoint
 	};
 }
+// src/crypto/fastBatchEngine.ts
+var SECP256K1_P = 115792089237316195423570985008687907853269984665640564039457584007908834671663n;
+new Int32Array([
+	0x428a2f98,
+	0x71374491,
+	0xb5c0fbcf,
+	0xe9b5dba5,
+	961987163,
+	0x59f111f1,
+	0x923f82a4,
+	0xab1c5ed5,
+	0xd807aa98,
+	310598401,
+	607225278,
+	0x550c7dc3,
+	0x72be5d74,
+	0x80deb1fe,
+	0x9bdc06a7,
+	0xc19bf174,
+	0xe49b69c1,
+	0xefbe4786,
+	0xfc19dc6,
+	604807628,
+	770255983,
+	0x4a7484aa,
+	0x5cb0a9dc,
+	0x76f988da,
+	0x983e5152,
+	0xa831c66d,
+	0xb00327c8,
+	0xbf597fc7,
+	0xc6e00bf3,
+	0xd5a79147,
+	0x6ca6351,
+	338241895,
+	666307205,
+	773529912,
+	0x4d2c6dfc,
+	0x53380d13,
+	0x650a7354,
+	0x766a0abb,
+	0x81c2c92e,
+	0x92722c85,
+	0xa2bfe8a1,
+	0xa81a664b,
+	0xc24b8b70,
+	0xc76c51a3,
+	0xd192e819,
+	0xd6990624,
+	0xf40e3585,
+	275423344,
+	430227734,
+	506948616,
+	659060556,
+	883997877,
+	958139571,
+	0x4ed8aa4a,
+	0x5b9cca4f,
+	0x682e6ff3,
+	0x748f82ee,
+	0x78a5636f,
+	0x84c87814,
+	0x8cc70208,
+	0x90befffa,
+	0xa4506ceb,
+	0xbef9a3f7,
+	0xc67178f2
+]);
+new Uint8Array([
+	0,
+	1,
+	2,
+	3,
+	4,
+	5,
+	6,
+	7,
+	8,
+	9,
+	10,
+	11,
+	12,
+	13,
+	14,
+	15,
+	7,
+	4,
+	13,
+	1,
+	10,
+	6,
+	15,
+	3,
+	12,
+	0,
+	9,
+	5,
+	2,
+	14,
+	11,
+	8,
+	3,
+	10,
+	14,
+	4,
+	9,
+	15,
+	8,
+	1,
+	2,
+	7,
+	0,
+	6,
+	13,
+	11,
+	5,
+	12,
+	1,
+	9,
+	11,
+	10,
+	0,
+	8,
+	12,
+	4,
+	13,
+	3,
+	7,
+	15,
+	14,
+	5,
+	6,
+	2,
+	4,
+	0,
+	5,
+	9,
+	7,
+	12,
+	2,
+	10,
+	14,
+	1,
+	3,
+	8,
+	11,
+	6,
+	15,
+	13
+]);
+new Uint8Array([
+	5,
+	14,
+	7,
+	0,
+	9,
+	2,
+	11,
+	4,
+	13,
+	6,
+	15,
+	8,
+	1,
+	10,
+	3,
+	12,
+	6,
+	11,
+	3,
+	7,
+	0,
+	13,
+	5,
+	10,
+	14,
+	15,
+	8,
+	12,
+	4,
+	9,
+	1,
+	2,
+	15,
+	5,
+	1,
+	3,
+	7,
+	14,
+	6,
+	9,
+	11,
+	8,
+	12,
+	2,
+	10,
+	0,
+	4,
+	13,
+	8,
+	6,
+	4,
+	1,
+	3,
+	11,
+	15,
+	0,
+	5,
+	12,
+	2,
+	13,
+	9,
+	7,
+	10,
+	14,
+	12,
+	15,
+	10,
+	4,
+	1,
+	5,
+	8,
+	7,
+	6,
+	2,
+	13,
+	14,
+	0,
+	3,
+	9,
+	11
+]);
+new Uint8Array([
+	11,
+	14,
+	15,
+	12,
+	5,
+	8,
+	7,
+	9,
+	11,
+	13,
+	14,
+	15,
+	6,
+	7,
+	9,
+	8,
+	7,
+	6,
+	8,
+	13,
+	11,
+	9,
+	7,
+	15,
+	7,
+	12,
+	15,
+	9,
+	11,
+	7,
+	13,
+	12,
+	11,
+	13,
+	6,
+	7,
+	14,
+	9,
+	13,
+	15,
+	14,
+	8,
+	13,
+	6,
+	5,
+	12,
+	7,
+	5,
+	11,
+	12,
+	14,
+	15,
+	14,
+	15,
+	9,
+	8,
+	9,
+	14,
+	5,
+	6,
+	8,
+	6,
+	5,
+	12,
+	9,
+	15,
+	5,
+	11,
+	6,
+	8,
+	13,
+	12,
+	5,
+	12,
+	13,
+	14,
+	11,
+	8,
+	5,
+	6
+]);
+new Uint8Array([
+	8,
+	9,
+	9,
+	11,
+	13,
+	15,
+	15,
+	5,
+	7,
+	7,
+	8,
+	11,
+	14,
+	14,
+	12,
+	6,
+	9,
+	13,
+	15,
+	7,
+	12,
+	8,
+	9,
+	11,
+	7,
+	7,
+	12,
+	7,
+	6,
+	15,
+	13,
+	11,
+	9,
+	7,
+	15,
+	11,
+	8,
+	6,
+	6,
+	14,
+	12,
+	13,
+	5,
+	14,
+	13,
+	13,
+	7,
+	5,
+	15,
+	5,
+	8,
+	11,
+	14,
+	14,
+	6,
+	14,
+	6,
+	9,
+	12,
+	9,
+	12,
+	5,
+	15,
+	8,
+	8,
+	5,
+	12,
+	9,
+	12,
+	5,
+	14,
+	6,
+	8,
+	13,
+	6,
+	5,
+	15,
+	13,
+	11,
+	11
+]);
 // src/crypto/webgpuEngine.ts
+function modP(a) {
+	const r = a % SECP256K1_P;
+	return r >= 0n ? r : r + SECP256K1_P;
+}
+function invertModP(a) {
+	let t = 0n;
+	let newT = 1n;
+	let r = SECP256K1_P;
+	let newR = modP(a);
+	while (newR !== 0n) {
+		const q = r / newR;
+		[t, newT] = [newT, t - q * newT];
+		[r, newR] = [newR, r - q * newR];
+	}
+	if (r > 1n) throw new Error("Non-invertible scalar mod p");
+	return t < 0n ? t + SECP256K1_P : t;
+}
 /**
 * Converts a 256-bit BigInt into 16 little-endian 16-bit limbs stored in u32 slots
 * so 16x16=32-bit products never overflow core WGSL u32 arithmetic.
@@ -20683,38 +21176,68 @@ function hash20ToLittleEndianU32Words(hash20) {
 	}
 	return words;
 }
+function selectWebGpuDispatchConfig(maxStorageBytes, maxWorkgroupStorage) {
+	const safeWgStorage = maxWorkgroupStorage ?? 16384;
+	const safeStorage = maxStorageBytes ?? 0x8000000;
+	if (safeWgStorage < 12288) return {
+		threadCount: 1024,
+		keysPerThread: 16
+	};
+	if (safeStorage >= 67108864) return {
+		threadCount: 4096,
+		keysPerThread: 32
+	};
+	return {
+		threadCount: 2048,
+		keysPerThread: 16
+	};
+}
 async function probeWebGpuSupport() {
 	try {
 		const navGpu = navigator.gpu;
 		if (!navGpu || typeof navGpu.requestAdapter !== "function") return {
 			supported: false,
 			adapterLabel: "Unavailable",
-			reason: "WebGPU API not exposed in this browser"
+			maxWorkgroups: 0,
+			recommendedThreadCount: GPU_THREAD_COUNT,
+			recommendedKeysPerThread: 16,
+			reason: "WebGPU API not exposed in this runtime"
 		};
 		const adapter = await navGpu.requestAdapter({ powerPreference: "high-performance" });
 		if (!adapter) return {
 			supported: false,
 			adapterLabel: "No GPU Adapter",
-			reason: "No hardware WebGPU adapter available (using multi-core CPU)"
+			maxWorkgroups: 0,
+			recommendedThreadCount: GPU_THREAD_COUNT,
+			recommendedKeysPerThread: 16,
+			reason: "No hardware WebGPU adapter available"
 		};
+		const desc = adapter.info?.description || adapter.info?.architecture || adapter.info?.vendor || "WebGPU Compute Adapter";
+		const cfg = selectWebGpuDispatchConfig(adapter.limits?.maxStorageBufferBindingSize, adapter.limits?.maxComputeWorkgroupStorageSize);
 		return {
 			supported: true,
-			adapterLabel: adapter.info?.description || adapter.info?.architecture || adapter.info?.vendor || "WebGPU Compute Adapter"
+			adapterLabel: desc,
+			maxWorkgroups: adapter.limits?.maxComputeWorkgroupsPerDimension ?? 65535,
+			recommendedThreadCount: cfg.threadCount,
+			recommendedKeysPerThread: cfg.keysPerThread
 		};
 	} catch (err) {
 		return {
 			supported: false,
 			adapterLabel: "Unavailable",
+			maxWorkgroups: 0,
+			recommendedThreadCount: GPU_THREAD_COUNT,
+			recommendedKeysPerThread: 16,
 			reason: err instanceof Error ? err.message : "WebGPU probe failed"
 		};
 	}
 }
 /**
-* WGSL Compute Shader implementing:
-* - secp256k1 16x16-bit limb modular arithmetic mod p = 2^256 - 2^32 - 977
-* - Affine point stepping by G and persistent GPU-resident thread state advance (+stride*G)
-* - Compressed pubkey SHA-256 (single 64-byte block) + RIPEMD-160 (single 64-byte block)
-* - Atomic 5-word Hash160 target comparison
+* Workgroup-Batched Montgomery WGSL Compute Shader:
+* - Uses Hillis-Steele parallel prefix & suffix products in var<workgroup> shared memory
+*   across all 64 workgroup lanes so only ONE modular inversion (fe_inv) runs per 64 threads!
+* - Evaluates secp256k1 16x16-bit limb modular arithmetic + compressed SHA-256 + RIPEMD-160
+*   completely on GPU, persisting updated ThreadPoint state across dispatches.
 */
 var SECP256K1_WGSL_SHADER = `
 struct Params {
@@ -20748,7 +21271,10 @@ struct MatchResult {
 @group(0) @binding(1) var<storage, read_write> points: array<ThreadPoint>;
 @group(0) @binding(2) var<storage, read_write> result: MatchResult;
 
-// p = 2^256 - 2^32 - 977 in 16-bit limbs
+var<workgroup> wg_pref: array<array<u32, 16>, 64>;
+var<workgroup> wg_suff: array<array<u32, 16>, 64>;
+var<workgroup> wg_total_inv: array<u32, 16>;
+
 fn p_limb(i: u32) -> u32 {
   if (i == 0u) { return 0xfc2fu; }
   if (i == 1u) { return 0xffffu; }
@@ -20766,6 +21292,12 @@ fn fe_one() -> array<u32, 16> {
   var r = fe_zero();
   r[0] = 1u;
   return r;
+}
+
+fn fe_is_zero(a: array<u32, 16>) -> bool {
+  var acc = 0u;
+  for (var i = 0u; i < 16u; i = i + 1u) { acc = acc | a[i]; }
+  return acc == 0u;
 }
 
 fn fe_gte_p(a: array<u32, 16>) -> bool {
@@ -20841,8 +21373,6 @@ fn fe_mul(a: array<u32, 16>, b: array<u32, 16>) -> array<u32, 16> {
     acc[i + 16u] = acc[i + 16u] + carry;
   }
 
-  // Fold upper 256 bits using 2^256 == 2^32 + 977 (mod p)
-  // Upper limbs 16..31 reduce into 0..15 + overflow limbs
   for (var pass = 0u; pass < 2u; pass = pass + 1u) {
     var carry977 = 0u;
     for (var i = 0u; i < 16u; i = i + 1u) {
@@ -20851,7 +21381,6 @@ fn fe_mul(a: array<u32, 16>, b: array<u32, 16>) -> array<u32, 16> {
       let prod = acc[i] + hi * 977u + carry977;
       acc[i] = prod & 0xffffu;
       carry977 = prod >> 16u;
-      // Add hi << 32 (limb shift +2)
       let s2 = acc[i + 2u] + hi;
       acc[i + 2u] = s2 & 0xffffu;
       acc[i + 3u] = acc[i + 3u] + (s2 >> 16u);
@@ -20866,7 +21395,6 @@ fn fe_mul(a: array<u32, 16>, b: array<u32, 16>) -> array<u32, 16> {
     }
   }
 
-  // Normalize carries inside 0..17
   var finalCarry = 0u;
   for (var i = 0u; i < 16u; i = i + 1u) {
     let s = acc[i] + finalCarry;
@@ -20902,7 +21430,6 @@ fn fe_sqr(a: array<u32, 16>) -> array<u32, 16> {
   return fe_mul(a, a);
 }
 
-// Modular inverse via addition chain for p - 2 = FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2D
 fn fe_inv(x: array<u32, 16>) -> array<u32, 16> {
   let x2 = fe_mul(fe_sqr(x), x);
   let x3 = fe_mul(fe_sqr(x2), x);
@@ -20945,16 +21472,13 @@ fn fe_inv(x: array<u32, 16>) -> array<u32, 16> {
   return fe_mul(t, x);
 }
 
-fn point_add_affine(
-  px: array<u32, 16>, py: array<u32, 16>,
-  qx: array<u32, 16>, qy: array<u32, 16>
-) -> ThreadPoint {
-  let dx = fe_sub(qx, px);
-  let dy = fe_sub(qy, py);
-  let invDx = fe_inv(dx);
-  let lambda = fe_mul(dy, invDx);
-  let x3 = fe_sub(fe_sub(fe_sqr(lambda), px), qx);
-  let y3 = fe_sub(fe_mul(lambda, fe_sub(px, x3)), py);
+fn point_double_affine(px: array<u32, 16>, py: array<u32, 16>) -> ThreadPoint {
+  let x2 = fe_sqr(px);
+  let threeX2 = fe_add(fe_add(x2, x2), x2);
+  let twoY = fe_add(py, py);
+  let lam = fe_mul(threeX2, fe_inv(twoY));
+  let x3 = fe_sub(fe_sub(fe_sqr(lam), px), px);
+  let y3 = fe_sub(fe_mul(lam, fe_sub(px, x3)), py);
   var out: ThreadPoint;
   out.x = x3;
   out.y = y3;
@@ -21097,31 +21621,169 @@ fn check_hash160(x: array<u32, 16>, y: array<u32, 16>) -> bool {
 }
 
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(local_invocation_id) lid_vec: vec3<u32>
+) {
   let tid = gid.x;
-  if (tid >= params.threadCount) { return; }
+  let lid = lid_vec.x;
+  let isActive = tid < params.threadCount;
 
-  var pt = points[tid];
+  var pt: ThreadPoint;
+  if (isActive) {
+    pt = points[tid];
+  } else {
+    pt.x = fe_one();
+    pt.y = fe_one();
+  }
+
   for (var step = 0u; step < params.keysPerThread; step = step + 1u) {
-    if (check_hash160(pt.x, pt.y)) {
+    if (isActive && check_hash160(pt.x, pt.y)) {
       let prev = atomicCompareExchangeWeak(&result.found, 0u, 1u);
       if (prev.exchanged) {
         result.threadIdx = tid;
         result.keyOffset = step;
       }
-      return;
     }
-    if (step + 1u < params.keysPerThread) {
-      pt = point_add_affine(pt.x, pt.y, params.gx, params.gy);
+
+    let isLastStep = (step + 1u) == params.keysPerThread;
+    let targetX = select(params.gx, params.strideX, isLastStep);
+    let targetY = select(params.gy, params.strideY, isLastStep);
+
+    let rawDx = fe_sub(targetX, pt.x);
+    let dxZero = fe_is_zero(rawDx);
+    let safeDx = select(rawDx, fe_one(), dxZero);
+
+    wg_pref[lid] = safeDx;
+    wg_suff[lid] = safeDx;
+    workgroupBarrier();
+
+    for (var off = 1u; off < 64u; off = off << 1u) {
+      var leftVal = fe_one();
+      if (lid >= off) {
+        leftVal = wg_pref[lid - off];
+      }
+      workgroupBarrier();
+      if (lid >= off) {
+        wg_pref[lid] = fe_mul(leftVal, wg_pref[lid]);
+      }
+      workgroupBarrier();
+    }
+
+    for (var off = 1u; off < 64u; off = off << 1u) {
+      var rightVal = fe_one();
+      if (lid + off < 64u) {
+        rightVal = wg_suff[lid + off];
+      }
+      workgroupBarrier();
+      if (lid + off < 64u) {
+        wg_suff[lid] = fe_mul(wg_suff[lid], rightVal);
+      }
+      workgroupBarrier();
+    }
+
+    if (lid == 63u) {
+      wg_total_inv = fe_inv(wg_pref[63u]);
+    }
+    workgroupBarrier();
+
+    if (isActive) {
+      if (dxZero) {
+        pt = point_double_affine(pt.x, pt.y);
+      } else {
+        var invDx = wg_total_inv;
+        if (lid > 0u) {
+          invDx = fe_mul(invDx, wg_pref[lid - 1u]);
+        }
+        if (lid + 1u < 64u) {
+          invDx = fe_mul(invDx, wg_suff[lid + 1u]);
+        }
+        let dy = fe_sub(targetY, pt.y);
+        let lambda = fe_mul(dy, invDx);
+        let x3 = fe_sub(fe_sub(fe_sqr(lambda), pt.x), targetX);
+        let y3 = fe_sub(fe_mul(lambda, fe_sub(pt.x, x3)), pt.y);
+        pt.x = x3;
+        pt.y = y3;
+      }
     }
   }
-  points[tid] = point_add_affine(pt.x, pt.y, params.strideX, params.strideY);
+
+  if (isActive) {
+    points[tid] = pt;
+  }
 }
 `;
-var GPU_THREAD_COUNT = 1024;
+var GPU_THREAD_COUNT = 2048;
 /**
-* Creates a GPU-accelerated compute runner for sequential chunks when WebGPU is present.
-* Returns null cleanly if WebGPU adapter/device creation fails.
+* Rapidly generates `count` consecutive stride-spaced affine points:
+*   P(startKey + i * strideStep) for i = 0 .. count-1
+* using Montgomery batch inversion (1 modular inverse per entire initialization).
+*/
+function buildThreadInitialPoints(startKey, count, strideStep) {
+	const out = new Uint32Array(count * 32);
+	const p0 = GENERATOR.multiply(startKey).toAffine();
+	out.set(bigintToU16Limbs(p0.x), 0);
+	out.set(bigintToU16Limbs(p0.y), 16);
+	if (count <= 1) return out;
+	const stepAff = GENERATOR.multiply(BigInt(strideStep)).toAffine();
+	const xs = new Array(count);
+	const ys = new Array(count);
+	xs[0] = p0.x;
+	ys[0] = p0.y;
+	const chunk = Math.min(256, count - 1);
+	const offX = new Array(chunk + 1);
+	const offY = new Array(chunk + 1);
+	offX[1] = stepAff.x;
+	offY[1] = stepAff.y;
+	let offPt = GENERATOR.multiply(BigInt(strideStep));
+	const stepPt = GENERATOR.multiply(BigInt(strideStep));
+	for (let j = 2; j <= chunk; j++) {
+		offPt = offPt.add(stepPt);
+		const aff = offPt.toAffine();
+		offX[j] = aff.x;
+		offY[j] = aff.y;
+	}
+	const dx = new Array(chunk + 1);
+	const pref = new Array(chunk + 1);
+	let filled = 1;
+	while (filled < count) {
+		const baseIdx = filled - 1;
+		const bx = xs[baseIdx];
+		const by = ys[baseIdx];
+		const take = Math.min(chunk, count - filled);
+		let running = 1n;
+		for (let j = 1; j <= take; j++) {
+			const diff = modP(offX[j] - bx);
+			dx[j] = diff === 0n ? 1n : diff;
+			running = modP(running * dx[j]);
+			pref[j] = running;
+		}
+		let inv = invertModP(pref[take]);
+		for (let j = take; j >= 1; j--) {
+			const invDx = j > 1 ? modP(inv * pref[j - 1]) : inv;
+			inv = modP(inv * dx[j]);
+			if (modP(offX[j] - bx) === 0n) {
+				const fb = GENERATOR.multiply(startKey + BigInt((baseIdx + j) * strideStep)).toAffine();
+				xs[baseIdx + j] = fb.x;
+				ys[baseIdx + j] = fb.y;
+			} else {
+				const ox = offX[j];
+				const lam = modP((offY[j] - by) * invDx);
+				const x3 = modP(lam * lam - bx - ox);
+				const y3 = modP(lam * (bx - x3) - by);
+				xs[baseIdx + j] = x3;
+				ys[baseIdx + j] = y3;
+			}
+			out.set(bigintToU16Limbs(xs[baseIdx + j]), (baseIdx + j) * 32);
+			out.set(bigintToU16Limbs(ys[baseIdx + j]), (baseIdx + j) * 32 + 16);
+		}
+		filled += take;
+	}
+	return out;
+}
+/**
+* Creates a GPU-accelerated compute runner using workgroup-batched Montgomery inversion.
+* Dynamically scales threadCount & keysPerThread according to device GPU adapter limits.
 */
 async function createWebGpuSession(startKey, targetHash160) {
 	try {
@@ -21130,6 +21792,10 @@ async function createWebGpuSession(startKey, targetHash160) {
 		const adapter = await navGpu.requestAdapter({ powerPreference: "high-performance" });
 		if (!adapter) return null;
 		const device = await adapter.requestDevice();
+		const dispatchCfg = selectWebGpuDispatchConfig(adapter.limits?.maxStorageBufferBindingSize, adapter.limits?.maxComputeWorkgroupStorageSize);
+		const threadCount = dispatchCfg.threadCount;
+		const keysPerThread = dispatchCfg.keysPerThread;
+		const batchSpan = threadCount * keysPerThread;
 		const module = device.createShaderModule({ code: SECP256K1_WGSL_SHADER });
 		const pipeline = device.createComputePipeline({
 			layout: "auto",
@@ -21140,11 +21806,11 @@ async function createWebGpuSession(startKey, targetHash160) {
 		});
 		const targetWords = hash20ToLittleEndianU32Words(targetHash160);
 		const gAff = GENERATOR.toAffine();
-		const strideAdvance = BigInt(GPU_THREAD_COUNT * 8 - 7);
+		const strideAdvance = BigInt(batchSpan - (keysPerThread - 1));
 		const strideAff = GENERATOR.multiply(strideAdvance).toAffine();
 		const uniformData = /* @__PURE__ */ new Uint32Array(72);
-		uniformData[0] = 8;
-		uniformData[1] = GPU_THREAD_COUNT;
+		uniformData[0] = keysPerThread;
+		uniformData[1] = threadCount;
 		uniformData[2] = targetWords[0];
 		uniformData[3] = targetWords[1];
 		uniformData[4] = targetWords[2];
@@ -21161,15 +21827,7 @@ async function createWebGpuSession(startKey, targetHash160) {
 			usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
 		});
 		device.queue.writeBuffer(uniformBuffer, 0, uniformData);
-		const pointsData = new Uint32Array(GPU_THREAD_COUNT * 32);
-		const step8G = GENERATOR.multiply(BigInt(8));
-		let curPt = GENERATOR.multiply(startKey);
-		for (let t = 0; t < GPU_THREAD_COUNT; t++) {
-			const aff = curPt.toAffine();
-			pointsData.set(bigintToU16Limbs(aff.x), t * 32);
-			pointsData.set(bigintToU16Limbs(aff.y), t * 32 + 16);
-			if (t + 1 < 1024) curPt = curPt.add(step8G);
-		}
+		const pointsData = buildThreadInitialPoints(startKey, threadCount, keysPerThread);
 		const pointsBuffer = device.createBuffer({
 			size: pointsData.byteLength,
 			usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
@@ -21202,30 +21860,32 @@ async function createWebGpuSession(startKey, targetHash160) {
 		});
 		const zeroResult = /* @__PURE__ */ new Uint32Array(4);
 		return {
+			threadCount,
+			keysPerThread,
+			batchSpan,
 			dispatchBatch: async (baseStartKey) => {
 				device.queue.writeBuffer(resultBuffer, 0, zeroResult);
 				const encoder = device.createCommandEncoder();
 				const pass = encoder.beginComputePass();
 				pass.setPipeline(pipeline);
 				pass.setBindGroup(0, bindGroup);
-				pass.dispatchWorkgroups(Math.ceil(GPU_THREAD_COUNT / 64));
+				pass.dispatchWorkgroups(Math.ceil(threadCount / 64));
 				pass.end();
 				encoder.copyBufferToBuffer(resultBuffer, 0, stagingBuffer, 0, 16);
 				device.queue.submit([encoder.finish()]);
 				await stagingBuffer.mapAsync(GPUMapMode.READ);
 				const mapped = new Uint32Array(stagingBuffer.getMappedRange().slice(0));
 				stagingBuffer.unmap();
-				const checked = GPU_THREAD_COUNT * 8;
 				if (mapped[0] === 1) {
 					const tid = mapped[1];
 					const offset = mapped[2];
 					return {
-						checked,
-						matchedKey: baseStartKey + BigInt(tid * 8 + offset)
+						checked: batchSpan,
+						matchedKey: baseStartKey + BigInt(tid * keysPerThread + offset)
 					};
 				}
 				return {
-					checked,
+					checked: batchSpan,
 					matchedKey: null
 				};
 			},
@@ -21242,6 +21902,10 @@ async function createWebGpuSession(startKey, targetHash160) {
 	}
 }
 // src/services/scanCoordinator.ts
+var cachedHardwareProfile = null;
+function bytesToHex(bytes) {
+	return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
 function formatElapsedForNotification(millis) {
 	const totalSec = Math.max(0, Math.floor(millis / 1e3));
 	const hrs = Math.floor(totalSec / 3600);
@@ -21251,10 +21915,12 @@ function formatElapsedForNotification(millis) {
 	return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
 }
 async function readDeviceTelemetry() {
-	const cpuCores = Math.max(1, navigator.hardwareConcurrency || 4);
+	const browserCores = Math.max(1, navigator.hardwareConcurrency || 4);
 	const deviceMemoryGb = typeof navigator.deviceMemory === "number" ? navigator.deviceMemory : null;
 	let batteryPercent = null;
 	let isCharging = false;
+	const [gpuProbe, hwProfile] = await Promise.all([probeWebGpuSupport(), getDeviceHardwareProfile()]);
+	if (hwProfile) cachedHardwareProfile = hwProfile;
 	try {
 		const navWithBattery = navigator;
 		if (typeof navWithBattery.getBattery === "function") {
@@ -21263,14 +21929,21 @@ async function readDeviceTelemetry() {
 			isCharging = battery.charging;
 		}
 	} catch {}
-	const gpuProbe = await probeWebGpuSupport();
+	const cpuCores = Math.max(browserCores, hwProfile?.cpuCores ?? 0);
+	const engineTier = hwProfile?.nativeAvailable ? hwProfile.engineTier : gpuProbe.supported ? "WebGPU Batch + Web Workers" : "Multi-Core Web Workers";
 	return {
 		cpuCores,
 		batteryPercent,
 		isCharging,
 		deviceMemoryGb,
 		webGpuSupported: gpuProbe.supported,
-		webGpuAdapter: gpuProbe.adapterLabel
+		webGpuAdapter: gpuProbe.adapterLabel,
+		nativeAvailable: hwProfile?.nativeAvailable ?? false,
+		hasArmCryptoSha2: hwProfile?.hasArmCryptoSha2 ?? false,
+		abi: hwProfile?.abi,
+		totalRamMb: hwProfile?.totalRamMb,
+		recommendedBatchSize: hwProfile?.recommendedBatchSize,
+		engineTier
 	};
 }
 var ScanCoordinator = class {
@@ -21280,9 +21953,12 @@ var ScanCoordinator = class {
 		this.wakeLock = null;
 		this.isStopping = false;
 		this.active = false;
+		this.nativeEngineActive = false;
 		this.snapshotBuilder = null;
 		this.gpuAbortFlag = false;
 		this.unsubNativeStop = null;
+		this.unsubNativeMatch = null;
+		this.unsubNativeComplete = null;
 	}
 	getCheckpointSnapshot() {
 		if (!this.active || !this.snapshotBuilder) return null;
@@ -21292,6 +21968,7 @@ var ScanCoordinator = class {
 		if (this.active) return;
 		this.active = true;
 		this.isStopping = false;
+		this.nativeEngineActive = false;
 		this.gpuAbortFlag = false;
 		const startTime = performance.now();
 		const wallStart = Date.now();
@@ -21323,9 +22000,12 @@ var ScanCoordinator = class {
 		const totalKeysDisplay = request.totalKeys.toString();
 		const baseKeysChecked = resumeFrom ? resumeFrom.keysChecked : 0;
 		const baseElapsedMillis = resumeFrom ? resumeFrom.elapsedMillis : 0;
-		let sessionKeysChecked = 0;
+		let workerSessionKeysChecked = 0;
+		let nativeSessionKeysChecked = 0;
+		let gpuSessionKeysChecked = 0;
 		let completedWorkers = 0;
 		let settled = false;
+		const getSessionKeysChecked = () => (this.nativeEngineActive ? nativeSessionKeysChecked : workerSessionKeysChecked) + gpuSessionKeysChecked;
 		const workerLocations = slices.map((slice) => ({
 			workerIndex: slice.workerIndex,
 			currentHex: slice.startKey.toString(16),
@@ -21353,8 +22033,36 @@ var ScanCoordinator = class {
 				visitedBuckets[b]++;
 			}
 		};
+		const mergeNativeSnapshot = (snap) => {
+			nativeSessionKeysChecked = Math.max(0, snap.totalKeysChecked - baseKeysChecked);
+			if (Array.isArray(snap.visitedBuckets) && snap.visitedBuckets.length === 100) {
+				let count = 0;
+				for (let i = 0; i < 100; i++) {
+					if (snap.visitedBuckets[i] > 0) visitedBuckets[i] = Math.max(visitedBuckets[i], snap.visitedBuckets[i]);
+					if (visitedBuckets[i] > 0) count++;
+				}
+				visitedBucketsCount = count;
+			}
+			if (Array.isArray(snap.workers)) for (const nw of snap.workers) {
+				const loc = workerLocations[nw.workerIndex];
+				const wc = workerCheckpoints[nw.workerIndex];
+				try {
+					const curKey = BigInt(`0x${nw.currentHex || "0"}`);
+					if (loc) {
+						loc.currentHex = nw.currentHex;
+						loc.anchorHex = nw.anchorHex;
+						loc.positionRatio = computeNormalizedPosition(curKey, request.startKey, request.endKey);
+						loc.keysChecked = nw.keysChecked;
+					}
+					if (wc) {
+						wc.nextCursorHex = nw.nextCursorHex || wc.nextCursorHex;
+						wc.keysChecked = nw.keysChecked;
+					}
+				} catch {}
+			}
+		};
 		const buildProgressSnapshot = () => {
-			const totalChecked = baseKeysChecked + sessionKeysChecked;
+			const totalChecked = baseKeysChecked + getSessionKeysChecked();
 			const checkedBig = BigInt(totalChecked);
 			if (isRandomLike) return {
 				totalChecked,
@@ -21381,7 +22089,7 @@ var ScanCoordinator = class {
 				strategy: request.strategy,
 				workerCount: slices.length,
 				source: request.source,
-				keysChecked: baseKeysChecked + sessionKeysChecked,
+				keysChecked: baseKeysChecked + getSessionKeysChecked(),
 				elapsedMillis: baseElapsedMillis + sessionElapsed,
 				visitedBuckets: [...visitedBuckets],
 				visitedBucketsCount,
@@ -21441,16 +22149,6 @@ var ScanCoordinator = class {
 				else sentinel.release().catch(() => {});
 			}).catch(() => {});
 		} catch {}
-		const initialSnapNotif = buildProgressSnapshot();
-		startNativeForegroundScan({
-			label: request.label,
-			workerCount: slices.length,
-			keysPerSecond: 0,
-			keysChecked: initialSnapNotif.totalChecked,
-			progressLabel: isRandomLike ? `${visitedBucketsCount}/100 zones` : initialSnapNotif.progressPercentLabel,
-			elapsedText: formatElapsedForNotification(baseElapsedMillis),
-			foundCount: callbacks.getFoundCount?.() ?? 0
-		});
 		subscribeNativeStopRequested(() => {
 			this.stop();
 		}).then((unsub) => {
@@ -21458,6 +22156,7 @@ var ScanCoordinator = class {
 			else unsub();
 		});
 		const initialSnap = buildProgressSnapshot();
+		const initialTierLabel = cachedHardwareProfile?.nativeAvailable ? cachedHardwareProfile.engineTier : profile.displayName;
 		callbacks.onStateChange((prev) => ({
 			...prev,
 			status: "RUNNING",
@@ -21474,7 +22173,7 @@ var ScanCoordinator = class {
 			progressPercentLabel: initialSnap.progressPercentLabel,
 			keysPerSecond: 0,
 			elapsedMillis: baseElapsedMillis,
-			statusMessage: resumeFrom ? `Resumed ${strategyLabel} (${initialSnap.totalChecked.toLocaleString()} keys) · ${slices.length} worker(s)` : `Running ${strategyLabel} on ${slices.length} worker(s) · ${profile.displayName}`,
+			statusMessage: resumeFrom ? `Resumed ${strategyLabel} (${initialSnap.totalChecked.toLocaleString()} keys) · ${slices.length} thread(s)` : `Running ${strategyLabel} on ${slices.length} thread(s) · ${initialTierLabel}`,
 			matchResult: null,
 			workerLocations: workerLocations.map((w) => ({ ...w })),
 			visitedBuckets: [...visitedBuckets],
@@ -21485,10 +22184,11 @@ var ScanCoordinator = class {
 			if (settled) return;
 			settled = true;
 			const finalCheckpoint = outcome === "STOPPED" ? createCheckpointSnapshot() : null;
+			const sessKeys = getSessionKeysChecked();
 			this.cleanup();
 			const sessionElapsed = Math.max(1, Math.round(performance.now() - startTime));
 			const totalElapsed = baseElapsedMillis + sessionElapsed;
-			const rate = sessionKeysChecked * 1e3 / sessionElapsed;
+			const rate = sessKeys * 1e3 / sessionElapsed;
 			let matchResult = null;
 			if (outcome === "MATCH_FOUND" && matchedHex) {
 				const wifCompressed = deriveCompressedWif(BigInt(`0x${matchedHex}`));
@@ -21529,7 +22229,7 @@ var ScanCoordinator = class {
 				targetAddress: request.targetAddress,
 				startHex: request.startHexNormalized,
 				endHex: request.endHexNormalized,
-				modeName: profile.displayName,
+				modeName: cachedHardwareProfile?.nativeAvailable ? `${profile.displayName} · Native C++` : profile.displayName,
 				strategyName: strategyLabel,
 				workerCount: slices.length,
 				keysChecked: snap.totalChecked,
@@ -21541,200 +22241,313 @@ var ScanCoordinator = class {
 				foundWifCompressed: matchResult?.wifCompressed
 			});
 		};
-		let lastNativeNotifMillis = performance.now();
-		this.monitorTimer = window.setInterval(() => {
-			if (settled) return;
-			const now = performance.now();
-			const sessionElapsed = Math.max(1, Math.round(now - startTime));
-			const totalElapsed = baseElapsedMillis + sessionElapsed;
-			const rate = sessionKeysChecked * 1e3 / sessionElapsed;
-			const snap = buildProgressSnapshot();
-			callbacks.onStateChange((prev) => ({
-				...prev,
-				keysChecked: snap.totalChecked,
-				progressFraction: snap.progressFraction,
-				progressPercentLabel: snap.progressPercentLabel,
-				keysPerSecond: rate,
-				elapsedMillis: totalElapsed,
-				statusMessage: isRandomLike ? `${strategyLabel} · ${visitedBucketsCount}/100 zones · ${Math.round(rate).toLocaleString()} keys/s` : `Linear · ${snap.progressPercentLabel} · ${Math.round(rate).toLocaleString()} keys/s`,
-				workerLocations: workerLocations.map((w) => ({ ...w })),
-				visitedBuckets: [...visitedBuckets],
-				visitedBucketsCount,
-				recentRandomJumps: [...recentRandomJumps]
-			}));
-			if (now - lastNativeNotifMillis >= 1e3) {
-				lastNativeNotifMillis = now;
-				updateNativeForegroundNotification({
-					label: request.label,
-					workerCount: slices.length,
-					keysPerSecond: Math.round(rate),
-					keysChecked: snap.totalChecked,
-					progressLabel: isRandomLike ? `${visitedBucketsCount}/100 zones (${snap.progressPercentLabel})` : snap.progressPercentLabel,
-					elapsedText: formatElapsedForNotification(totalElapsed),
-					foundCount: callbacks.getFoundCount?.() ?? 0
-				});
-			}
-		}, 250);
-		if (request.useWebGpu && isZeroOverlap && permutationSeedHex) (async () => {
-			const blockSize = choosePermutationBlockSize(request.totalKeys);
-			const totalBlocks = computeTotalBlocks(request.totalKeys, blockSize);
-			const batchSpan = BigInt(GPU_THREAD_COUNT * 8);
-			if (totalBlocks <= BigInt(slices.length * 4) || blockSize < batchSpan) return;
-			const seed = BigInt(`0x${permutationSeedHex}`);
-			let tailIdx = totalBlocks - 1n;
-			const firstBounds = getPermutedBlockBounds(request.startKey, request.endKey, blockSize, totalBlocks, tailIdx, seed);
-			const gpuSession = await createWebGpuSession(firstBounds.blockStart, request.targetHash160);
-			if (!gpuSession || settled || this.gpuAbortFlag) {
-				gpuSession?.destroy();
-				return;
-			}
-			try {
-				let cursorKey = firstBounds.blockStart;
-				while (!settled && !this.gpuAbortFlag && !this.isStopping && tailIdx > BigInt(slices.length * 2)) {
-					if (cursorKey + batchSpan - 1n > firstBounds.blockEnd) {
-						tailIdx -= 1n;
-						cursorKey = getPermutedBlockBounds(request.startKey, request.endKey, blockSize, totalBlocks, tailIdx, seed).blockStart;
-						const nextGpu = await createWebGpuSession(cursorKey, request.targetHash160);
-						if (!nextGpu) break;
-						gpuSession.destroy();
-						const res = await nextGpu.dispatchBatch(cursorKey);
-						nextGpu.destroy();
+		const launchWebGpuCoProcessor = () => {
+			if (!request.useWebGpu || !isZeroOverlap || !permutationSeedHex) return;
+			(async () => {
+				const blockSize = choosePermutationBlockSize(request.totalKeys);
+				const totalBlocks = computeTotalBlocks(request.totalKeys, blockSize);
+				if (totalBlocks <= BigInt(slices.length * 4)) return;
+				const seed = BigInt(`0x${permutationSeedHex}`);
+				let tailIdx = totalBlocks - 1n;
+				let currentBounds = getPermutedBlockBounds(request.startKey, request.endKey, blockSize, totalBlocks, tailIdx, seed);
+				let gpuSession = await createWebGpuSession(currentBounds.blockStart, request.targetHash160);
+				if (!gpuSession || settled || this.gpuAbortFlag) {
+					gpuSession?.destroy();
+					return;
+				}
+				try {
+					let cursorKey = currentBounds.blockStart;
+					while (!settled && !this.gpuAbortFlag && !this.isStopping && tailIdx > BigInt(slices.length * 2)) {
+						const batchSpan = BigInt(gpuSession.batchSpan);
+						if (cursorKey + batchSpan - 1n > currentBounds.blockEnd) {
+							tailIdx -= 1n;
+							currentBounds = getPermutedBlockBounds(request.startKey, request.endKey, blockSize, totalBlocks, tailIdx, seed);
+							cursorKey = currentBounds.blockStart;
+							const nextGpu = await createWebGpuSession(cursorKey, request.targetHash160);
+							gpuSession.destroy();
+							if (!nextGpu || settled || this.gpuAbortFlag) {
+								nextGpu?.destroy();
+								return;
+							}
+							gpuSession = nextGpu;
+						}
+						const res = await gpuSession.dispatchBatch(cursorKey);
 						if (settled || this.gpuAbortFlag) break;
-						sessionKeysChecked += res.checked;
+						gpuSessionKeysChecked += res.checked;
 						markBucketSpan(cursorKey, cursorKey + BigInt(res.checked - 1));
 						if (res.matchedKey !== null) {
-							finalize("MATCH_FOUND", `Match found (WebGPU · ${strategyLabel}) — inspect inside this session`, `WebGPU verification match found`, res.matchedKey.toString(16).padStart(64, "0"));
+							finalize("MATCH_FOUND", `Match found (WebGPU · ${strategyLabel}) — saved to History Vault`, "WebGPU batch verification match found", res.matchedKey.toString(16).padStart(64, "0"));
 							break;
 						}
-						cursorKey += batchSpan;
-						continue;
+						cursorKey += BigInt(gpuSession.batchSpan);
 					}
-					const res = await gpuSession.dispatchBatch(cursorKey);
-					if (settled || this.gpuAbortFlag) break;
-					sessionKeysChecked += res.checked;
-					markBucketSpan(cursorKey, cursorKey + BigInt(res.checked - 1));
-					if (res.matchedKey !== null) {
-						finalize("MATCH_FOUND", `Match found (WebGPU · ${strategyLabel}) — inspect inside this session`, `WebGPU verification match found`, res.matchedKey.toString(16).padStart(64, "0"));
-						break;
-					}
-					cursorKey += batchSpan;
+				} finally {
+					gpuSession.destroy();
 				}
-			} finally {
-				gpuSession.destroy();
-			}
-		})();
-		for (const slice of slices) {
-			const worker = new Worker(new URL(
-				/* @vite-ignore */
-				new URL("scanWorker-mzGbro8y.js", import.meta.url).href,
-				"" + import.meta.url
-			), { type: "module" });
-			this.workers.push(worker);
-			worker.onmessage = (event) => {
-				if (settled) return;
-				const msg = event.data;
-				if (msg.type === "PROGRESS") {
-					sessionKeysChecked += msg.deltaChecked;
-					const loc = workerLocations[msg.workerIndex];
-					const wc = workerCheckpoints[msg.workerIndex];
-					const curKey = BigInt(`0x${msg.currentHex}`);
-					if (loc) {
-						const ancKey = BigInt(`0x${msg.anchorHex}`);
-						const posRatio = computeNormalizedPosition(curKey, request.startKey, request.endKey);
-						loc.currentHex = msg.currentHex;
-						loc.anchorHex = msg.anchorHex;
-						loc.positionRatio = posRatio;
-						loc.keysChecked += msg.deltaChecked;
-						markBucketSpan(ancKey, curKey);
-						if (isRandomLike && msg.isNewAnchor) {
-							const ancRatio = computeNormalizedPosition(ancKey, request.startKey, request.endKey);
-							recentRandomJumps.unshift({
-								id: `${wallStart}-${jumpSeq++}`,
-								workerIndex: msg.workerIndex,
-								anchorHex: msg.anchorHex,
-								positionRatio: ancRatio,
-								timestampMillis: Date.now()
-							});
-							if (recentRandomJumps.length > 8) recentRandomJumps.pop();
-						}
-					}
-					if (wc) {
-						wc.nextCursorHex = isZeroOverlap && msg.completedLogicalBlockHex ? msg.completedLogicalBlockHex : (curKey + 1n).toString(16);
-						wc.keysChecked += msg.deltaChecked;
-					}
-					return;
-				}
-				if (msg.type === "MATCH") {
-					sessionKeysChecked += msg.deltaChecked;
-					const loc = workerLocations[msg.workerIndex];
-					if (loc) {
-						const curKey = BigInt(`0x${msg.currentHex}`);
-						loc.currentHex = msg.currentHex;
-						loc.positionRatio = computeNormalizedPosition(curKey, request.startKey, request.endKey);
-						loc.keysChecked += msg.deltaChecked;
-						markBucketSpan(curKey, curKey);
-					}
-					const totalChecked = baseKeysChecked + sessionKeysChecked;
-					finalize("MATCH_FOUND", `Match found (${strategyLabel}) — inspect or copy inside this session`, `${strategyLabel} verification match found after ${totalChecked.toLocaleString()} keys`, msg.privateKeyHex);
-					return;
-				}
-				if (msg.type === "DONE") {
-					sessionKeysChecked += msg.deltaChecked;
-					const loc = workerLocations[msg.workerIndex];
-					const wc = workerCheckpoints[msg.workerIndex];
-					const curKey = BigInt(`0x${msg.currentHex}`);
-					if (loc) {
-						loc.currentHex = msg.currentHex;
-						loc.positionRatio = computeNormalizedPosition(curKey, request.startKey, request.endKey);
-						loc.keysChecked += msg.deltaChecked;
-						markBucketSpan(slice.startKey, curKey);
-					}
-					if (wc) {
-						if (isZeroOverlap && msg.completedLogicalBlockHex) wc.nextCursorHex = msg.completedLogicalBlockHex;
-						else wc.nextCursorHex = (!isRandomLike && !this.isStopping ? slice.endKey + 1n : curKey + 1n).toString(16);
-						wc.keysChecked += msg.deltaChecked;
-					}
-					completedWorkers++;
-					if (completedWorkers >= slices.length) {
-						const totalChecked = baseKeysChecked + sessionKeysChecked;
-						if (this.isStopping) finalize("STOPPED", `Scan stopped · ${totalChecked.toLocaleString()} keys checked (saved)`, `Stopped by user (${strategyLabel})`);
-						else finalize("COMPLETED_NO_MATCH", "Range complete · no match found", "Range exhausted with no match");
-					}
-					return;
-				}
-				if (msg.type === "ERROR") finalize("ERROR", `Error: ${msg.message}`, msg.message);
-			};
-			worker.onerror = (err) => {
-				if (!settled) finalize("ERROR", `Worker error: ${err.message || "Execution failed"}`, err.message || "Worker execution failed");
-			};
-			worker.postMessage({
-				type: "START",
-				workerIndex: slice.workerIndex,
-				startHex: slice.startKey.toString(16),
-				endHex: slice.endKey.toString(16),
-				targetHash160: request.targetHash160,
-				strategy: request.strategy,
-				yieldEveryBatches: profile.yieldEveryBatches,
-				yieldMillis: profile.yieldMillis,
-				logicalBlockStartHex: slice.logicalBlockStart !== void 0 ? slice.logicalBlockStart.toString(16) : void 0,
-				logicalBlockStepHex: slice.logicalBlockStep !== void 0 ? slice.logicalBlockStep.toString(16) : void 0,
-				permutationSeedHex
+			})();
+		};
+		const launchWebWorkersFallback = () => {
+			const initialSnapNotif = buildProgressSnapshot();
+			startNativeForegroundScan({
+				label: request.label,
+				workerCount: slices.length,
+				keysPerSecond: 0,
+				keysChecked: initialSnapNotif.totalChecked,
+				progressLabel: isRandomLike ? `${visitedBucketsCount}/100 zones` : initialSnapNotif.progressPercentLabel,
+				elapsedText: formatElapsedForNotification(baseElapsedMillis),
+				foundCount: callbacks.getFoundCount?.() ?? 0
 			});
-		}
+			let lastNativeNotifMillis = performance.now();
+			this.monitorTimer = window.setInterval(() => {
+				if (settled) return;
+				const now = performance.now();
+				const sessionElapsed = Math.max(1, Math.round(now - startTime));
+				const totalElapsed = baseElapsedMillis + sessionElapsed;
+				const rate = getSessionKeysChecked() * 1e3 / sessionElapsed;
+				const snap = buildProgressSnapshot();
+				callbacks.onStateChange((prev) => ({
+					...prev,
+					keysChecked: snap.totalChecked,
+					progressFraction: snap.progressFraction,
+					progressPercentLabel: snap.progressPercentLabel,
+					keysPerSecond: rate,
+					elapsedMillis: totalElapsed,
+					statusMessage: isRandomLike ? `${strategyLabel} · ${visitedBucketsCount}/100 zones · ${formatThroughput(rate)}` : `Linear · ${snap.progressPercentLabel} · ${formatThroughput(rate)}`,
+					workerLocations: workerLocations.map((w) => ({ ...w })),
+					visitedBuckets: [...visitedBuckets],
+					visitedBucketsCount,
+					recentRandomJumps: [...recentRandomJumps]
+				}));
+				if (now - lastNativeNotifMillis >= 1e3) {
+					lastNativeNotifMillis = now;
+					updateNativeForegroundNotification({
+						label: request.label,
+						workerCount: slices.length,
+						keysPerSecond: Math.round(rate),
+						keysChecked: snap.totalChecked,
+						progressLabel: isRandomLike ? `${visitedBucketsCount}/100 zones (${snap.progressPercentLabel})` : snap.progressPercentLabel,
+						elapsedText: formatElapsedForNotification(totalElapsed),
+						foundCount: callbacks.getFoundCount?.() ?? 0
+					});
+				}
+			}, 250);
+			launchWebGpuCoProcessor();
+			for (const slice of slices) {
+				const worker = new Worker(new URL(
+					/* @vite-ignore */
+					new URL("scanWorker-mzGbro8y.js", import.meta.url).href,
+					"" + import.meta.url
+				), { type: "module" });
+				this.workers.push(worker);
+				worker.onmessage = (event) => {
+					if (settled) return;
+					const msg = event.data;
+					if (msg.type === "PROGRESS") {
+						workerSessionKeysChecked += msg.deltaChecked;
+						const loc = workerLocations[msg.workerIndex];
+						const wc = workerCheckpoints[msg.workerIndex];
+						const curKey = BigInt(`0x${msg.currentHex}`);
+						if (loc) {
+							const ancKey = BigInt(`0x${msg.anchorHex}`);
+							const posRatio = computeNormalizedPosition(curKey, request.startKey, request.endKey);
+							loc.currentHex = msg.currentHex;
+							loc.anchorHex = msg.anchorHex;
+							loc.positionRatio = posRatio;
+							loc.keysChecked += msg.deltaChecked;
+							markBucketSpan(ancKey, curKey);
+							if (isRandomLike && msg.isNewAnchor) {
+								const ancRatio = computeNormalizedPosition(ancKey, request.startKey, request.endKey);
+								recentRandomJumps.unshift({
+									id: `${wallStart}-${jumpSeq++}`,
+									workerIndex: msg.workerIndex,
+									anchorHex: msg.anchorHex,
+									positionRatio: ancRatio,
+									timestampMillis: Date.now()
+								});
+								if (recentRandomJumps.length > 8) recentRandomJumps.pop();
+							}
+						}
+						if (wc) {
+							wc.nextCursorHex = isZeroOverlap && msg.completedLogicalBlockHex ? msg.completedLogicalBlockHex : (curKey + 1n).toString(16);
+							wc.keysChecked += msg.deltaChecked;
+						}
+						return;
+					}
+					if (msg.type === "MATCH") {
+						workerSessionKeysChecked += msg.deltaChecked;
+						const loc = workerLocations[msg.workerIndex];
+						if (loc) {
+							const curKey = BigInt(`0x${msg.currentHex}`);
+							loc.currentHex = msg.currentHex;
+							loc.positionRatio = computeNormalizedPosition(curKey, request.startKey, request.endKey);
+							loc.keysChecked += msg.deltaChecked;
+							markBucketSpan(curKey, curKey);
+						}
+						const totalChecked = baseKeysChecked + getSessionKeysChecked();
+						finalize("MATCH_FOUND", `Match found (${strategyLabel}) — saved to History Vault`, `${strategyLabel} verification match found after ${totalChecked.toLocaleString()} keys`, msg.privateKeyHex);
+						return;
+					}
+					if (msg.type === "DONE") {
+						workerSessionKeysChecked += msg.deltaChecked;
+						const loc = workerLocations[msg.workerIndex];
+						const wc = workerCheckpoints[msg.workerIndex];
+						const curKey = BigInt(`0x${msg.currentHex}`);
+						if (loc) {
+							loc.currentHex = msg.currentHex;
+							loc.positionRatio = computeNormalizedPosition(curKey, request.startKey, request.endKey);
+							loc.keysChecked += msg.deltaChecked;
+							markBucketSpan(slice.startKey, curKey);
+						}
+						if (wc) {
+							if (isZeroOverlap && msg.completedLogicalBlockHex) wc.nextCursorHex = msg.completedLogicalBlockHex;
+							else wc.nextCursorHex = (!isRandomLike && !this.isStopping ? slice.endKey + 1n : curKey + 1n).toString(16);
+							wc.keysChecked += msg.deltaChecked;
+						}
+						completedWorkers++;
+						if (completedWorkers >= slices.length) {
+							const totalChecked = baseKeysChecked + getSessionKeysChecked();
+							if (this.isStopping) finalize("STOPPED", `Scan stopped · ${totalChecked.toLocaleString()} keys checked (saved)`, `Stopped by user (${strategyLabel})`);
+							else finalize("COMPLETED_NO_MATCH", "Range complete · no match found", "Range exhausted with no match");
+						}
+						return;
+					}
+					if (msg.type === "ERROR") finalize("ERROR", `Error: ${msg.message}`, msg.message);
+				};
+				worker.onerror = (err) => {
+					if (!settled) finalize("ERROR", `Worker error: ${err.message || "Execution failed"}`, err.message || "Worker execution failed");
+				};
+				worker.postMessage({
+					type: "START",
+					workerIndex: slice.workerIndex,
+					startHex: slice.startKey.toString(16),
+					endHex: slice.endKey.toString(16),
+					targetHash160: request.targetHash160,
+					strategy: request.strategy,
+					yieldEveryBatches: profile.yieldEveryBatches,
+					yieldMillis: profile.yieldMillis,
+					logicalBlockStartHex: slice.logicalBlockStart !== void 0 ? slice.logicalBlockStart.toString(16) : void 0,
+					logicalBlockStepHex: slice.logicalBlockStep !== void 0 ? slice.logicalBlockStep.toString(16) : void 0,
+					permutationSeedHex
+				});
+			}
+		};
+		const tryNativeAndroidEngine = async () => {
+			const hw = cachedHardwareProfile ?? await getDeviceHardwareProfile();
+			if (hw) cachedHardwareProfile = hw;
+			if (settled || !this.active || this.isStopping) return;
+			if (!hw?.nativeAvailable) {
+				launchWebWorkersFallback();
+				return;
+			}
+			const [unsubMatch, unsubComplete] = await Promise.all([subscribeNativeMatch((ev) => {
+				if (settled) return;
+				if (ev.snapshotJson) try {
+					mergeNativeSnapshot(JSON.parse(ev.snapshotJson));
+				} catch {}
+				nativeSessionKeysChecked = Math.max(nativeSessionKeysChecked, Math.max(0, ev.totalKeysChecked - baseKeysChecked));
+				finalize("MATCH_FOUND", `Match found (${hw.engineTier}) — saved to History Vault`, `${hw.engineTier} match found after ${ev.totalKeysChecked.toLocaleString()} keys`, ev.matchedHex);
+			}), subscribeNativeComplete((ev) => {
+				if (settled) return;
+				if (ev.snapshotJson) try {
+					mergeNativeSnapshot(JSON.parse(ev.snapshotJson));
+				} catch {}
+				nativeSessionKeysChecked = Math.max(nativeSessionKeysChecked, Math.max(0, ev.totalKeysChecked - baseKeysChecked));
+				if (ev.stopped || this.isStopping) finalize("STOPPED", `Scan stopped · ${ev.totalKeysChecked.toLocaleString()} keys checked (saved)`, `Stopped by user (${hw.engineTier})`);
+				else finalize("COMPLETED_NO_MATCH", "Range complete · no match found", `Range exhausted with no match (${hw.engineTier})`);
+			})]);
+			if (settled || !this.active || this.isStopping) {
+				unsubMatch();
+				unsubComplete();
+				return;
+			}
+			this.unsubNativeMatch = unsubMatch;
+			this.unsubNativeComplete = unsubComplete;
+			this.nativeEngineActive = true;
+			if (!(await startNativeScanEngine({
+				label: request.label,
+				targetAddress: request.targetAddress,
+				rangeStartHex: request.startHexNormalized,
+				rangeEndHex: request.endHexNormalized,
+				targetHash160Hex: bytesToHex(request.targetHash160),
+				strategy: isZeroOverlap ? 1 : isRandom ? 2 : 0,
+				threadCount: slices.length,
+				batchSize: hw.recommendedBatchSize || 2048,
+				modeName: profile.displayName,
+				permutationSeedHex: permutationSeedHex || "",
+				baseKeysChecked,
+				baseElapsedMillis,
+				foundCount: callbacks.getFoundCount?.() ?? 0,
+				slices: slices.map((s) => ({
+					workerIndex: s.workerIndex,
+					startHex: s.startKey.toString(16),
+					endHex: s.endKey.toString(16),
+					cursorHex: isZeroOverlap && s.logicalBlockStart !== void 0 ? s.logicalBlockStart.toString(16) : s.startKey.toString(16),
+					keysCheckedBase: workerCheckpoints[s.workerIndex]?.keysChecked ?? 0
+				}))
+			})).started) {
+				this.nativeEngineActive = false;
+				unsubMatch();
+				unsubComplete();
+				this.unsubNativeMatch = null;
+				this.unsubNativeComplete = null;
+				if (!settled && this.active && !this.isStopping) launchWebWorkersFallback();
+				return;
+			}
+			launchWebGpuCoProcessor();
+			this.monitorTimer = window.setInterval(() => {
+				if (settled || !this.active) return;
+				getNativeScanSnapshot().then((nativeSnap) => {
+					if (!nativeSnap || settled) return;
+					mergeNativeSnapshot(nativeSnap);
+					if (nativeSnap.matchFound && nativeSnap.matchedHex) {
+						finalize("MATCH_FOUND", `Match found (${hw.engineTier}) — saved to History Vault`, `${hw.engineTier} match found after ${nativeSnap.totalKeysChecked.toLocaleString()} keys`, nativeSnap.matchedHex);
+						return;
+					}
+					const sessionElapsed = Math.max(1, Math.round(performance.now() - startTime));
+					const totalElapsed = baseElapsedMillis + sessionElapsed;
+					const rate = getSessionKeysChecked() * 1e3 / sessionElapsed;
+					const prog = buildProgressSnapshot();
+					callbacks.onStateChange((prev) => ({
+						...prev,
+						keysChecked: prog.totalChecked,
+						progressFraction: prog.progressFraction,
+						progressPercentLabel: prog.progressPercentLabel,
+						keysPerSecond: rate,
+						elapsedMillis: totalElapsed,
+						statusMessage: isRandomLike ? `${hw.engineTier} · ${visitedBucketsCount}/100 zones · ${formatThroughput(rate)}` : `${hw.engineTier} · ${prog.progressPercentLabel} · ${formatThroughput(rate)}`,
+						workerLocations: workerLocations.map((w) => ({ ...w })),
+						visitedBuckets: [...visitedBuckets],
+						visitedBucketsCount
+					}));
+				});
+			}, 250);
+		};
+		if (isNativeAndroid()) tryNativeAndroidEngine();
+		else launchWebWorkersFallback();
 	}
 	stop() {
 		if (!this.active) return;
 		this.isStopping = true;
 		this.gpuAbortFlag = true;
+		if (this.nativeEngineActive) stopNativeScanEngine();
 		for (const worker of this.workers) worker.postMessage({ type: "STOP" });
 	}
 	cleanup() {
 		this.active = false;
+		this.nativeEngineActive = false;
 		this.gpuAbortFlag = true;
 		this.snapshotBuilder = null;
 		if (this.unsubNativeStop) {
 			this.unsubNativeStop();
 			this.unsubNativeStop = null;
+		}
+		if (this.unsubNativeMatch) {
+			this.unsubNativeMatch();
+			this.unsubNativeMatch = null;
+		}
+		if (this.unsubNativeComplete) {
+			this.unsubNativeComplete();
+			this.unsubNativeComplete = null;
 		}
 		stopNativeForegroundScan();
 		if (this.monitorTimer !== null) {

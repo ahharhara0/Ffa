@@ -159,6 +159,12 @@ export interface DeviceTelemetry {
   deviceMemoryGb: number | null;
   webGpuSupported?: boolean;
   webGpuAdapter?: string;
+  nativeAvailable?: boolean;
+  hasArmCryptoSha2?: boolean;
+  abi?: string;
+  totalRamMb?: number;
+  recommendedBatchSize?: number;
+  engineTier?: string;
 }
 
 export interface WorkerLiveLocation {

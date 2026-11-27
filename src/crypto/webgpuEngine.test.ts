@@ -4,6 +4,7 @@ import {
   SECP256K1_WGSL_SHADER,
   bigintToU16Limbs,
   hash20ToLittleEndianU32Words,
+  selectWebGpuDispatchConfig,
   u16LimbsToBigint,
 } from './webgpuEngine';
 import { deriveCompressedHash160 } from './bitcoinAddressCodec';
@@ -33,8 +34,24 @@ test('hash20ToLittleEndianU32Words packs 20 bytes into 5 unsigned 32-bit words',
   }
 });
 
-test('WGSL compute shader includes required entry point and bindings', () => {
+test('WGSL compute shader uses workgroup Montgomery batch inversion and required entry points', () => {
   assert.ok(SECP256K1_WGSL_SHADER.includes('@compute @workgroup_size(64)'));
+  assert.ok(SECP256K1_WGSL_SHADER.includes('var<workgroup> wg_pref'));
+  assert.ok(SECP256K1_WGSL_SHADER.includes('var<workgroup> wg_suff'));
+  assert.ok(SECP256K1_WGSL_SHADER.includes('workgroupBarrier()'));
   assert.ok(SECP256K1_WGSL_SHADER.includes('fn main('));
   assert.ok(SECP256K1_WGSL_SHADER.includes('check_hash160'));
+});
+
+test('selectWebGpuDispatchConfig scales dynamically with device limits', () => {
+  const highEnd = selectWebGpuDispatchConfig(128 * 1024 * 1024, 32768);
+  assert.equal(highEnd.threadCount, 4096);
+  assert.equal(highEnd.keysPerThread, 32);
+
+  const midTier = selectWebGpuDispatchConfig(16 * 1024 * 1024, 16384);
+  assert.equal(midTier.threadCount, 2048);
+  assert.equal(midTier.keysPerThread, 16);
+
+  const restrictedWg = selectWebGpuDispatchConfig(64 * 1024 * 1024, 8192);
+  assert.equal(restrictedWg.threadCount, 1024);
 });

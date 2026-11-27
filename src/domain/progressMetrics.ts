@@ -85,3 +85,18 @@ export function computeKeyspaceBucketRange(
 
   return [b0, b1];
 }
+
+/**
+ * Formats key scanning rate cleanly across K/s and M/s ranges.
+ */
+export function formatThroughput(keysPerSecond: number): string {
+  const safe = Number.isFinite(keysPerSecond) && keysPerSecond > 0 ? keysPerSecond : 0;
+  if (safe >= 1_000_000) {
+    return `${(safe / 1_000_000).toFixed(2)} M/s`;
+  }
+  if (safe >= 1_000) {
+    return `${(safe / 1_000).toFixed(1)} K/s`;
+  }
+  return `${Math.round(safe).toLocaleString()} keys/s`;
+}
+

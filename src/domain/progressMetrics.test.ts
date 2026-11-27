@@ -5,6 +5,7 @@ import {
   computeKeyspaceBucketRange,
   computeNormalizedPosition,
   formatExactProgressPercent,
+  formatThroughput,
 } from './progressMetrics';
 
 test('computes exact BigInt progress fraction and percent formatting for small and 71-bit ranges', () => {
@@ -32,3 +33,12 @@ test('maps scalar positions accurately to [0, 1] and 100 keyspace buckets', () =
   assert.deepEqual(computeKeyspaceBucketRange(end, end, start, end, 100), [99, 99]);
   assert.deepEqual(computeKeyspaceBucketRange(mid, mid, start, end, 100), [50, 50]);
 });
+
+test('formats throughput accurately in keys/s, K/s, and M/s', () => {
+  assert.equal(formatThroughput(0), '0 keys/s');
+  assert.equal(formatThroughput(842), '842 keys/s');
+  assert.equal(formatThroughput(12_540), '12.5 K/s');
+  assert.equal(formatThroughput(4_850_000), '4.85 M/s');
+  assert.equal(formatThroughput(24_120_000), '24.12 M/s');
+});
+

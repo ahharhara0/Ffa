@@ -25,6 +25,7 @@ import type {
   ScanCheckpoint,
   ScanSessionState,
 } from '../domain/models';
+import { formatThroughput } from '../domain/progressMetrics';
 import type { ConfigureFormState } from '../domain/formState';
 
 interface DashboardScreenProps {
@@ -461,7 +462,7 @@ export function DashboardScreen({
               <Gauge className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
             </div>
             <span className="mt-1 block font-mono text-base font-bold text-slate-900 tabular-nums md:text-lg dark:text-slate-100">
-              {Math.round(session.keysPerSecond).toLocaleString()} k/s
+              {formatThroughput(session.keysPerSecond)}
             </span>
           </div>
 
@@ -641,11 +642,19 @@ export function DashboardScreen({
             </h2>
             <span className="inline-flex items-center gap-1.5 font-mono text-xs text-slate-600 dark:text-slate-400">
               <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{session.telemetry.cpuCores} CPU threads</span>
+              <span>
+                {session.telemetry.cpuCores} cores
+                {session.telemetry.abi ? ` · ${session.telemetry.abi}` : ''}
+              </span>
             </span>
           </div>
           <p className="mt-2 text-xs text-slate-600 dark:text-slate-400">
-            2048-key Montgomery Batch Affine · Background WakeLock + status notification active during Android scans.
+            {session.telemetry.engineTier || 'Multi-Core Batch Affine'} ·{' '}
+            {session.telemetry.recommendedBatchSize ?? 2048}-key Montgomery batch
+            {session.telemetry.hasArmCryptoSha2 ? ' · ARMv8 HW SHA-256 active' : ''}.
+            {session.telemetry.totalRamMb
+              ? ` ${(session.telemetry.totalRamMb / 1024).toFixed(1)} GB RAM.`
+              : ''}
             {session.telemetry.batteryPercent !== null
               ? ` Battery ${session.telemetry.batteryPercent}%${session.telemetry.isCharging ? ' (Charging)' : ''}.`
               : ''}

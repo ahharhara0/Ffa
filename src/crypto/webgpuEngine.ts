@@ -1,8 +1,31 @@
 import { GENERATOR } from './bitcoinAddressCodec';
+import { SECP256K1_P } from './fastBatchEngine';
+
+function modP(a: bigint): bigint {
+  const r = a % SECP256K1_P;
+  return r >= 0n ? r : r + SECP256K1_P;
+}
+
+function invertModP(a: bigint): bigint {
+  let t = 0n;
+  let newT = 1n;
+  let r = SECP256K1_P;
+  let newR = modP(a);
+  while (newR !== 0n) {
+    const q = r / newR;
+    [t, newT] = [newT, t - q * newT];
+    [r, newR] = [newR, r - q * newR];
+  }
+  if (r > 1n) throw new Error('Non-invertible scalar mod p');
+  return t < 0n ? t + SECP256K1_P : t;
+}
 
 export interface WebGpuProbeResult {
   supported: boolean;
   adapterLabel: string;
+  maxWorkgroups: number;
+  recommendedThreadCount: number;
+  recommendedKeysPerThread: number;
   reason?: string;
 }
 
@@ -45,12 +68,32 @@ export function hash20ToLittleEndianU32Words(hash20: Uint8Array): Uint32Array {
   return words;
 }
 
+export function selectWebGpuDispatchConfig(maxStorageBytes?: number, maxWorkgroupStorage?: number): {
+  threadCount: number;
+  keysPerThread: number;
+} {
+  const safeWgStorage = maxWorkgroupStorage ?? 16384;
+  const safeStorage = maxStorageBytes ?? 128 * 1024 * 1024;
+  if (safeWgStorage < 12288) {
+    return { threadCount: 1024, keysPerThread: 16 };
+  }
+  if (safeStorage >= 64 * 1024 * 1024) {
+    return { threadCount: 4096, keysPerThread: 32 };
+  }
+  return { threadCount: 2048, keysPerThread: 16 };
+}
+
 export async function probeWebGpuSupport(): Promise<WebGpuProbeResult> {
   try {
     const navGpu = (navigator as Navigator & {
       gpu?: {
         requestAdapter: (opts?: { powerPreference?: string }) => Promise<{
           info?: { description?: string; vendor?: string; architecture?: string };
+          limits?: {
+            maxComputeWorkgroupsPerDimension?: number;
+            maxStorageBufferBindingSize?: number;
+            maxComputeWorkgroupStorageSize?: number;
+          };
         } | null>;
       };
     }).gpu;
@@ -59,7 +102,10 @@ export async function probeWebGpuSupport(): Promise<WebGpuProbeResult> {
       return {
         supported: false,
         adapterLabel: 'Unavailable',
-        reason: 'WebGPU API not exposed in this browser',
+        maxWorkgroups: 0,
+        recommendedThreadCount: GPU_THREAD_COUNT,
+        recommendedKeysPerThread: GPU_KEYS_PER_THREAD,
+        reason: 'WebGPU API not exposed in this runtime',
       };
     }
 
@@ -68,7 +114,10 @@ export async function probeWebGpuSupport(): Promise<WebGpuProbeResult> {
       return {
         supported: false,
         adapterLabel: 'No GPU Adapter',
-        reason: 'No hardware WebGPU adapter available (using multi-core CPU)',
+        maxWorkgroups: 0,
+        recommendedThreadCount: GPU_THREAD_COUNT,
+        recommendedKeysPerThread: GPU_KEYS_PER_THREAD,
+        reason: 'No hardware WebGPU adapter available',
       };
     }
 
@@ -78,25 +127,36 @@ export async function probeWebGpuSupport(): Promise<WebGpuProbeResult> {
       adapter.info?.vendor ||
       'WebGPU Compute Adapter';
 
+    const cfg = selectWebGpuDispatchConfig(
+      adapter.limits?.maxStorageBufferBindingSize,
+      adapter.limits?.maxComputeWorkgroupStorageSize
+    );
+
     return {
       supported: true,
       adapterLabel: desc,
+      maxWorkgroups: adapter.limits?.maxComputeWorkgroupsPerDimension ?? 65535,
+      recommendedThreadCount: cfg.threadCount,
+      recommendedKeysPerThread: cfg.keysPerThread,
     };
   } catch (err) {
     return {
       supported: false,
       adapterLabel: 'Unavailable',
+      maxWorkgroups: 0,
+      recommendedThreadCount: GPU_THREAD_COUNT,
+      recommendedKeysPerThread: GPU_KEYS_PER_THREAD,
       reason: err instanceof Error ? err.message : 'WebGPU probe failed',
     };
   }
 }
 
 /**
- * WGSL Compute Shader implementing:
- * - secp256k1 16x16-bit limb modular arithmetic mod p = 2^256 - 2^32 - 977
- * - Affine point stepping by G and persistent GPU-resident thread state advance (+stride*G)
- * - Compressed pubkey SHA-256 (single 64-byte block) + RIPEMD-160 (single 64-byte block)
- * - Atomic 5-word Hash160 target comparison
+ * Workgroup-Batched Montgomery WGSL Compute Shader:
+ * - Uses Hillis-Steele parallel prefix & suffix products in var<workgroup> shared memory
+ *   across all 64 workgroup lanes so only ONE modular inversion (fe_inv) runs per 64 threads!
+ * - Evaluates secp256k1 16x16-bit limb modular arithmetic + compressed SHA-256 + RIPEMD-160
+ *   completely on GPU, persisting updated ThreadPoint state across dispatches.
  */
 export const SECP256K1_WGSL_SHADER = /* wgsl */ `
 struct Params {
@@ -130,7 +190,10 @@ struct MatchResult {
 @group(0) @binding(1) var<storage, read_write> points: array<ThreadPoint>;
 @group(0) @binding(2) var<storage, read_write> result: MatchResult;
 
-// p = 2^256 - 2^32 - 977 in 16-bit limbs
+var<workgroup> wg_pref: array<array<u32, 16>, 64>;
+var<workgroup> wg_suff: array<array<u32, 16>, 64>;
+var<workgroup> wg_total_inv: array<u32, 16>;
+
 fn p_limb(i: u32) -> u32 {
   if (i == 0u) { return 0xfc2fu; }
   if (i == 1u) { return 0xffffu; }
@@ -148,6 +211,12 @@ fn fe_one() -> array<u32, 16> {
   var r = fe_zero();
   r[0] = 1u;
   return r;
+}
+
+fn fe_is_zero(a: array<u32, 16>) -> bool {
+  var acc = 0u;
+  for (var i = 0u; i < 16u; i = i + 1u) { acc = acc | a[i]; }
+  return acc == 0u;
 }
 
 fn fe_gte_p(a: array<u32, 16>) -> bool {
@@ -223,8 +292,6 @@ fn fe_mul(a: array<u32, 16>, b: array<u32, 16>) -> array<u32, 16> {
     acc[i + 16u] = acc[i + 16u] + carry;
   }
 
-  // Fold upper 256 bits using 2^256 == 2^32 + 977 (mod p)
-  // Upper limbs 16..31 reduce into 0..15 + overflow limbs
   for (var pass = 0u; pass < 2u; pass = pass + 1u) {
     var carry977 = 0u;
     for (var i = 0u; i < 16u; i = i + 1u) {
@@ -233,7 +300,6 @@ fn fe_mul(a: array<u32, 16>, b: array<u32, 16>) -> array<u32, 16> {
       let prod = acc[i] + hi * 977u + carry977;
       acc[i] = prod & 0xffffu;
       carry977 = prod >> 16u;
-      // Add hi << 32 (limb shift +2)
       let s2 = acc[i + 2u] + hi;
       acc[i + 2u] = s2 & 0xffffu;
       acc[i + 3u] = acc[i + 3u] + (s2 >> 16u);
@@ -248,7 +314,6 @@ fn fe_mul(a: array<u32, 16>, b: array<u32, 16>) -> array<u32, 16> {
     }
   }
 
-  // Normalize carries inside 0..17
   var finalCarry = 0u;
   for (var i = 0u; i < 16u; i = i + 1u) {
     let s = acc[i] + finalCarry;
@@ -284,7 +349,6 @@ fn fe_sqr(a: array<u32, 16>) -> array<u32, 16> {
   return fe_mul(a, a);
 }
 
-// Modular inverse via addition chain for p - 2 = FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2D
 fn fe_inv(x: array<u32, 16>) -> array<u32, 16> {
   let x2 = fe_mul(fe_sqr(x), x);
   let x3 = fe_mul(fe_sqr(x2), x);
@@ -327,16 +391,13 @@ fn fe_inv(x: array<u32, 16>) -> array<u32, 16> {
   return fe_mul(t, x);
 }
 
-fn point_add_affine(
-  px: array<u32, 16>, py: array<u32, 16>,
-  qx: array<u32, 16>, qy: array<u32, 16>
-) -> ThreadPoint {
-  let dx = fe_sub(qx, px);
-  let dy = fe_sub(qy, py);
-  let invDx = fe_inv(dx);
-  let lambda = fe_mul(dy, invDx);
-  let x3 = fe_sub(fe_sub(fe_sqr(lambda), px), qx);
-  let y3 = fe_sub(fe_mul(lambda, fe_sub(px, x3)), py);
+fn point_double_affine(px: array<u32, 16>, py: array<u32, 16>) -> ThreadPoint {
+  let x2 = fe_sqr(px);
+  let threeX2 = fe_add(fe_add(x2, x2), x2);
+  let twoY = fe_add(py, py);
+  let lam = fe_mul(threeX2, fe_inv(twoY));
+  let x3 = fe_sub(fe_sub(fe_sqr(lam), px), px);
+  let y3 = fe_sub(fe_mul(lam, fe_sub(px, x3)), py);
   var out: ThreadPoint;
   out.x = x3;
   out.y = y3;
@@ -479,32 +540,106 @@ fn check_hash160(x: array<u32, 16>, y: array<u32, 16>) -> bool {
 }
 
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(local_invocation_id) lid_vec: vec3<u32>
+) {
   let tid = gid.x;
-  if (tid >= params.threadCount) { return; }
+  let lid = lid_vec.x;
+  let isActive = tid < params.threadCount;
 
-  var pt = points[tid];
+  var pt: ThreadPoint;
+  if (isActive) {
+    pt = points[tid];
+  } else {
+    pt.x = fe_one();
+    pt.y = fe_one();
+  }
+
   for (var step = 0u; step < params.keysPerThread; step = step + 1u) {
-    if (check_hash160(pt.x, pt.y)) {
+    if (isActive && check_hash160(pt.x, pt.y)) {
       let prev = atomicCompareExchangeWeak(&result.found, 0u, 1u);
       if (prev.exchanged) {
         result.threadIdx = tid;
         result.keyOffset = step;
       }
-      return;
     }
-    if (step + 1u < params.keysPerThread) {
-      pt = point_add_affine(pt.x, pt.y, params.gx, params.gy);
+
+    let isLastStep = (step + 1u) == params.keysPerThread;
+    let targetX = select(params.gx, params.strideX, isLastStep);
+    let targetY = select(params.gy, params.strideY, isLastStep);
+
+    let rawDx = fe_sub(targetX, pt.x);
+    let dxZero = fe_is_zero(rawDx);
+    let safeDx = select(rawDx, fe_one(), dxZero);
+
+    wg_pref[lid] = safeDx;
+    wg_suff[lid] = safeDx;
+    workgroupBarrier();
+
+    for (var off = 1u; off < 64u; off = off << 1u) {
+      var leftVal = fe_one();
+      if (lid >= off) {
+        leftVal = wg_pref[lid - off];
+      }
+      workgroupBarrier();
+      if (lid >= off) {
+        wg_pref[lid] = fe_mul(leftVal, wg_pref[lid]);
+      }
+      workgroupBarrier();
+    }
+
+    for (var off = 1u; off < 64u; off = off << 1u) {
+      var rightVal = fe_one();
+      if (lid + off < 64u) {
+        rightVal = wg_suff[lid + off];
+      }
+      workgroupBarrier();
+      if (lid + off < 64u) {
+        wg_suff[lid] = fe_mul(wg_suff[lid], rightVal);
+      }
+      workgroupBarrier();
+    }
+
+    if (lid == 63u) {
+      wg_total_inv = fe_inv(wg_pref[63u]);
+    }
+    workgroupBarrier();
+
+    if (isActive) {
+      if (dxZero) {
+        pt = point_double_affine(pt.x, pt.y);
+      } else {
+        var invDx = wg_total_inv;
+        if (lid > 0u) {
+          invDx = fe_mul(invDx, wg_pref[lid - 1u]);
+        }
+        if (lid + 1u < 64u) {
+          invDx = fe_mul(invDx, wg_suff[lid + 1u]);
+        }
+        let dy = fe_sub(targetY, pt.y);
+        let lambda = fe_mul(dy, invDx);
+        let x3 = fe_sub(fe_sub(fe_sqr(lambda), pt.x), targetX);
+        let y3 = fe_sub(fe_mul(lambda, fe_sub(pt.x, x3)), pt.y);
+        pt.x = x3;
+        pt.y = y3;
+      }
     }
   }
-  points[tid] = point_add_affine(pt.x, pt.y, params.strideX, params.strideY);
+
+  if (isActive) {
+    points[tid] = pt;
+  }
 }
 `;
 
-export const GPU_THREAD_COUNT = 1024;
-export const GPU_KEYS_PER_THREAD = 8;
+export const GPU_THREAD_COUNT = 2048;
+export const GPU_KEYS_PER_THREAD = 16;
 
 export interface WebGpuSessionHandle {
+  threadCount: number;
+  keysPerThread: number;
+  batchSpan: number;
   dispatchBatch: (
     baseStartKey: bigint
   ) => Promise<{ checked: number; matchedKey: bigint | null }>;
@@ -512,8 +647,91 @@ export interface WebGpuSessionHandle {
 }
 
 /**
- * Creates a GPU-accelerated compute runner for sequential chunks when WebGPU is present.
- * Returns null cleanly if WebGPU adapter/device creation fails.
+ * Rapidly generates `count` consecutive stride-spaced affine points:
+ *   P(startKey + i * strideStep) for i = 0 .. count-1
+ * using Montgomery batch inversion (1 modular inverse per entire initialization).
+ */
+function buildThreadInitialPoints(
+  startKey: bigint,
+  count: number,
+  strideStep: number
+): Uint32Array {
+  const out = new Uint32Array(count * 32);
+  const p0 = GENERATOR.multiply(startKey).toAffine();
+  out.set(bigintToU16Limbs(p0.x), 0);
+  out.set(bigintToU16Limbs(p0.y), 16);
+  if (count <= 1) return out;
+
+  const stepAff = GENERATOR.multiply(BigInt(strideStep)).toAffine();
+  // Step sequentially in batches of 512 using affine additions with Montgomery batch inversion
+  const xs = new Array<bigint>(count);
+  const ys = new Array<bigint>(count);
+  xs[0] = p0.x;
+  ys[0] = p0.y;
+
+  // Build offset table j * (strideStep * G) for j = 1..255
+  const chunk = Math.min(256, count - 1);
+  const offX = new Array<bigint>(chunk + 1);
+  const offY = new Array<bigint>(chunk + 1);
+  offX[1] = stepAff.x;
+  offY[1] = stepAff.y;
+  let offPt = GENERATOR.multiply(BigInt(strideStep));
+  const stepPt = GENERATOR.multiply(BigInt(strideStep));
+  for (let j = 2; j <= chunk; j++) {
+    offPt = offPt.add(stepPt);
+    const aff = offPt.toAffine();
+    offX[j] = aff.x;
+    offY[j] = aff.y;
+  }
+
+  const dx = new Array<bigint>(chunk + 1);
+  const pref = new Array<bigint>(chunk + 1);
+
+  let filled = 1;
+  while (filled < count) {
+    const baseIdx = filled - 1;
+    const bx = xs[baseIdx];
+    const by = ys[baseIdx];
+    const take = Math.min(chunk, count - filled);
+
+    let running = 1n;
+    for (let j = 1; j <= take; j++) {
+      const diff = modP(offX[j] - bx);
+      dx[j] = diff === 0n ? 1n : diff;
+      running = modP(running * dx[j]);
+      pref[j] = running;
+    }
+
+    let inv = invertModP(pref[take]);
+    for (let j = take; j >= 1; j--) {
+      const invDx = j > 1 ? modP(inv * pref[j - 1]) : inv;
+      inv = modP(inv * dx[j]);
+      const diff = modP(offX[j] - bx);
+      if (diff === 0n) {
+        const fb = GENERATOR.multiply(startKey + BigInt((baseIdx + j) * strideStep)).toAffine();
+        xs[baseIdx + j] = fb.x;
+        ys[baseIdx + j] = fb.y;
+      } else {
+        const ox = offX[j];
+        const oy = offY[j];
+        const lam = modP((oy - by) * invDx);
+        const x3 = modP(lam * lam - bx - ox);
+        const y3 = modP(lam * (bx - x3) - by);
+        xs[baseIdx + j] = x3;
+        ys[baseIdx + j] = y3;
+      }
+      out.set(bigintToU16Limbs(xs[baseIdx + j]), (baseIdx + j) * 32);
+      out.set(bigintToU16Limbs(ys[baseIdx + j]), (baseIdx + j) * 32 + 16);
+    }
+    filled += take;
+  }
+
+  return out;
+}
+
+/**
+ * Creates a GPU-accelerated compute runner using workgroup-batched Montgomery inversion.
+ * Dynamically scales threadCount & keysPerThread according to device GPU adapter limits.
  */
 export async function createWebGpuSession(
   startKey: bigint,
@@ -527,6 +745,14 @@ export async function createWebGpuSession(
     if (!adapter) return null;
     const device = await adapter.requestDevice();
 
+    const dispatchCfg = selectWebGpuDispatchConfig(
+      adapter.limits?.maxStorageBufferBindingSize,
+      adapter.limits?.maxComputeWorkgroupStorageSize
+    );
+    const threadCount = dispatchCfg.threadCount;
+    const keysPerThread = dispatchCfg.keysPerThread;
+    const batchSpan = threadCount * keysPerThread;
+
     const module = device.createShaderModule({ code: SECP256K1_WGSL_SHADER });
     const pipeline = device.createComputePipeline({
       layout: 'auto',
@@ -535,14 +761,14 @@ export async function createWebGpuSession(
 
     const targetWords = hash20ToLittleEndianU32Words(targetHash160);
     const gAff = GENERATOR.toAffine();
-    // Stride after stepping (GPU_KEYS_PER_THREAD - 1) steps: advance to next thread window
-    const strideAdvance = BigInt(GPU_THREAD_COUNT * GPU_KEYS_PER_THREAD - (GPU_KEYS_PER_THREAD - 1));
+    // On final step of keysPerThread, points[tid] advances by (threadCount * keysPerThread - (keysPerThread - 1)) * G
+    // so after finishing [0..keysPerThread-1], next dispatch starts at +threadCount * keysPerThread * G
+    const strideAdvance = BigInt(batchSpan - (keysPerThread - 1));
     const strideAff = GENERATOR.multiply(strideAdvance).toAffine();
 
-    // Uniform struct: 8 u32 + 4 * 16 u32 = 72 u32 = 288 bytes
     const uniformData = new Uint32Array(72);
-    uniformData[0] = GPU_KEYS_PER_THREAD;
-    uniformData[1] = GPU_THREAD_COUNT;
+    uniformData[0] = keysPerThread;
+    uniformData[1] = threadCount;
     uniformData[2] = targetWords[0];
     uniformData[3] = targetWords[1];
     uniformData[4] = targetWords[2];
@@ -563,19 +789,7 @@ export async function createWebGpuSession(
     });
     device.queue.writeBuffer(uniformBuffer, 0, uniformData);
 
-    // Initialize GPU_THREAD_COUNT starting points on CPU quickly via incremental point additions
-    const pointsData = new Uint32Array(GPU_THREAD_COUNT * 32);
-    const step8G = GENERATOR.multiply(BigInt(GPU_KEYS_PER_THREAD));
-    let curPt = GENERATOR.multiply(startKey);
-    for (let t = 0; t < GPU_THREAD_COUNT; t++) {
-      const aff = curPt.toAffine();
-      pointsData.set(bigintToU16Limbs(aff.x), t * 32);
-      pointsData.set(bigintToU16Limbs(aff.y), t * 32 + 16);
-      if (t + 1 < GPU_THREAD_COUNT) {
-        curPt = curPt.add(step8G);
-      }
-    }
-
+    const pointsData = buildThreadInitialPoints(startKey, threadCount, keysPerThread);
     const pointsBuffer = device.createBuffer({
       size: pointsData.byteLength,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
@@ -603,13 +817,16 @@ export async function createWebGpuSession(
     const zeroResult = new Uint32Array(4);
 
     return {
+      threadCount,
+      keysPerThread,
+      batchSpan,
       dispatchBatch: async (baseStartKey: bigint) => {
         device.queue.writeBuffer(resultBuffer, 0, zeroResult);
         const encoder = device.createCommandEncoder();
         const pass = encoder.beginComputePass();
         pass.setPipeline(pipeline);
         pass.setBindGroup(0, bindGroup);
-        pass.dispatchWorkgroups(Math.ceil(GPU_THREAD_COUNT / 64));
+        pass.dispatchWorkgroups(Math.ceil(threadCount / 64));
         pass.end();
         encoder.copyBufferToBuffer(resultBuffer, 0, stagingBuffer, 0, 16);
         device.queue.submit([encoder.finish()]);
@@ -618,16 +835,15 @@ export async function createWebGpuSession(
         const mapped = new Uint32Array(stagingBuffer.getMappedRange().slice(0));
         stagingBuffer.unmap();
 
-        const checked = GPU_THREAD_COUNT * GPU_KEYS_PER_THREAD;
         if (mapped[0] === 1) {
           const tid = mapped[1];
           const offset = mapped[2];
           return {
-            checked,
-            matchedKey: baseStartKey + BigInt(tid * GPU_KEYS_PER_THREAD + offset),
+            checked: batchSpan,
+            matchedKey: baseStartKey + BigInt(tid * keysPerThread + offset),
           };
         }
-        return { checked, matchedKey: null };
+        return { checked: batchSpan, matchedKey: null };
       },
       destroy: () => {
         uniformBuffer.destroy();

@@ -253,12 +253,12 @@ public class ScannerForegroundService extends Service {
 
     private String formatCompactRate(long rate) {
         if (rate >= 1_000_000) {
-            return String.format(java.util.Locale.US, "%.2fM/s", rate / 1_000_000.0);
+            return String.format(java.util.Locale.US, "%.2f M/s", rate / 1_000_000.0);
         }
         if (rate >= 1_000) {
-            return String.format(java.util.Locale.US, "%.1fk/s", rate / 1_000.0);
+            return String.format(java.util.Locale.US, "%.1f K/s", rate / 1_000.0);
         }
-        return rate + " k/s";
+        return rate + " keys/s";
     }
 
     private void acquireWakeLock() {
