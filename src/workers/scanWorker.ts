@@ -58,8 +58,8 @@ export type WorkerOutgoingMessage =
     }
   | { type: 'ERROR'; workerIndex: number; message: string };
 
-const REPORT_BATCH_THRESHOLD = 4096;
-const LARGE_RANDOM_BURST = 4096;
+const REPORT_BATCH_THRESHOLD = 16384;
+const LARGE_RANDOM_BURST = 16384;
 const SMALL_RANDOM_BURST = 64;
 
 let stopRequested = false;
@@ -124,7 +124,7 @@ async function runSlice(msg: WorkerStartMessage): Promise<void> {
         return;
       }
       const now = performance.now();
-      if (now - lastYieldTime >= 25) {
+      if (now - lastYieldTime >= 80) {
         await yieldZeroClamp();
         lastYieldTime = performance.now();
       }
@@ -182,7 +182,7 @@ async function runSlice(msg: WorkerStartMessage): Promise<void> {
           pendingProgress = 0;
           isFirstReportForAnchor = false;
           await maybeYield();
-        } else if (msg.yieldEveryBatches === 1 || performance.now() - lastYieldTime >= 25) {
+        } else if (msg.yieldEveryBatches === 1 || performance.now() - lastYieldTime >= 80) {
           await maybeYield();
         }
 

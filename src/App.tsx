@@ -21,20 +21,30 @@ import { loadBundledPuzzles } from './data/bundledPuzzles';
 import { parsePuzzleCsv } from './data/csvParser';
 import {
   clearCheckpoint,
+  hydrateDurableState,
   loadCheckpoint,
   loadCustomPuzzles,
+  loadFoundKeys,
   loadHistory,
   loadPreferences,
+  persistFoundKeyDurable,
+  removeFoundKeyDurable,
   saveCheckpoint,
   saveCustomPuzzles,
   saveHistory,
   savePreferences,
 } from './data/storage';
+import {
+  clearNonMatchHistory,
+  mergeFoundKeys,
+  mergeHistoryEntries,
+} from './data/vaultMerge';
 import { decodeP2pkhAddressToHash160 } from './crypto/bitcoinAddressCodec';
 import type { ConfigureFormState } from './domain/formState';
 import type {
   AppRoute,
   AutoSaveIntervalSeconds,
+  FoundKeyRecord,
   PerformanceModeId,
   Puzzle,
   PuzzleFilter,
@@ -49,8 +59,8 @@ import type {
 import { parseHexScalar, validateScanInput } from './domain/validation';
 import { ScanCoordinator, readDeviceTelemetry } from './services/scanCoordinator';
 
-const NAV_ITEMS: { id: AppRoute; label: string; icon: typeof LayoutDashboard }[] = [
-  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+const DESKTOP_NAV_ITEMS: { id: AppRoute; label: string; icon: typeof LayoutDashboard }[] = [
+  { id: 'dashboard', label: 'Scan', icon: LayoutDashboard },
   { id: 'configure', label: 'Verify', icon: SlidersHorizontal },
   { id: 'library', label: 'Library', icon: Library },
   { id: 'splitter', label: 'Splitter', icon: Scissors },
@@ -58,12 +68,19 @@ const NAV_ITEMS: { id: AppRoute; label: string; icon: typeof LayoutDashboard }[]
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
+const MOBILE_NAV_ITEMS: { id: AppRoute; label: string; icon: typeof LayoutDashboard }[] = [
+  { id: 'dashboard', label: 'Scan', icon: LayoutDashboard },
+  { id: 'configure', label: 'Verify', icon: SlidersHorizontal },
+  { id: 'library', label: 'Library', icon: Library },
+  { id: 'history', label: 'History', icon: History },
+];
+
 const ROUTE_TITLES: Record<AppRoute, string> = {
-  dashboard: 'Dashboard',
+  dashboard: 'Scanner',
   configure: 'Verify',
   library: 'Puzzle Library',
   splitter: 'Range Splitter',
-  history: 'Operation History',
+  history: 'History & Vault',
   settings: 'Settings',
 };
 
@@ -108,10 +125,14 @@ export default function App() {
   const [preferences, setPreferences] = useState<UserPreferences>(() => loadPreferences(maxCores));
   const [customPuzzles, setCustomPuzzles] = useState<Puzzle[]>(() => loadCustomPuzzles());
   const bundledPuzzles = useMemo(() => loadBundledPuzzles(), []);
+  const [foundKeys, setFoundKeys] = useState<FoundKeyRecord[]>(() => loadFoundKeys());
   const [history, setHistory] = useState<ScanHistoryEntry[]>(() => loadHistory());
   const [savedCheckpoint, setSavedCheckpoint] = useState<ScanCheckpoint | null>(() =>
     loadCheckpoint()
   );
+
+  const foundKeysCountRef = useRef(foundKeys.length);
+  foundKeysCountRef.current = foundKeys.length;
 
   const [searchQuery, setSearchQuery] = useState('');
   const [puzzleFilter, setPuzzleFilter] = useState<PuzzleFilter>('ALL');
@@ -167,6 +188,25 @@ export default function App() {
     void readDeviceTelemetry().then((telemetry) => {
       setSession((prev) => ({ ...prev, telemetry }));
     });
+
+    // Hydrate found keys, history, and checkpoints from IndexedDB + Android Native Vault
+    void hydrateDurableState().then((hydrated) => {
+      if (hydrated.foundKeys.length > 0) {
+        setFoundKeys((prev) => mergeFoundKeys(hydrated.foundKeys, prev));
+      }
+      if (hydrated.history.length > 0) {
+        setHistory((prev) => mergeHistoryEntries(hydrated.history, prev));
+      }
+      if (hydrated.checkpoint) {
+        setSavedCheckpoint((prev) => {
+          if (!prev || hydrated.checkpoint!.savedAtMillis > prev.savedAtMillis) {
+            return hydrated.checkpoint;
+          }
+          return prev;
+        });
+      }
+    });
+
     return () => {
       coordinatorRef.current?.stop();
     };
@@ -334,9 +374,18 @@ export default function App() {
     }));
   };
 
+  const handleMaxPower = useCallback(() => {
+    updateFormFields((p) => ({
+      ...p,
+      mode: 'ULTRA',
+      workerCount: maxCores,
+    }));
+  }, [maxCores, updateFormFields]);
+
   const startScanCallbacks = useMemo(
     () => ({
       onStateChange: (updater: (prev: ScanSessionState) => ScanSessionState) => setSession(updater),
+      getFoundCount: () => foundKeysCountRef.current,
       onStoppedCheckpoint: (cp: ScanCheckpoint) => {
         saveCheckpoint(cp);
         setSavedCheckpoint(cp);
@@ -346,8 +395,32 @@ export default function App() {
           clearCheckpoint();
           setSavedCheckpoint(null);
         }
+
+        if (
+          entry.outcome === 'MATCH_FOUND' &&
+          entry.foundPrivateKeyHex &&
+          entry.foundWifCompressed
+        ) {
+          const record: FoundKeyRecord = {
+            id: `vault-${entry.id}`,
+            foundAtMillis: entry.timestampMillis,
+            label: entry.label,
+            address: entry.targetAddress,
+            privateKeyHex: entry.foundPrivateKeyHex,
+            wifCompressed: entry.foundWifCompressed,
+            startHex: entry.startHex,
+            endHex: entry.endHex,
+            strategyName: entry.strategyName,
+            keysChecked: entry.keysChecked,
+          };
+          setFoundKeys((prev) => mergeFoundKeys([record], prev));
+          void persistFoundKeyDurable(record).then((synced) => {
+            setFoundKeys((prev) => mergeFoundKeys(synced, prev));
+          });
+        }
+
         setHistory((prev) => {
-          const next = [entry, ...prev].slice(0, 200);
+          const next = mergeHistoryEntries([entry], prev);
           saveHistory(next);
           return next;
         });
@@ -476,8 +549,17 @@ export default function App() {
   };
 
   const handleClearHistory = () => {
-    setHistory([]);
-    saveHistory([]);
+    setHistory((prev) => {
+      const kept = clearNonMatchHistory(prev);
+      saveHistory(kept);
+      return kept;
+    });
+  };
+
+  const handleRemoveFoundKey = (id: string) => {
+    void removeFoundKeyDurable(id).then((next) => {
+      setFoundKeys(next);
+    });
   };
 
   const handleThemeChange = (theme: ThemePreference) => {
@@ -527,7 +609,7 @@ export default function App() {
           </div>
 
           <nav aria-label="Primary navigation" className="space-y-1">
-            {NAV_ITEMS.map((item) => {
+            {DESKTOP_NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               const active = route === item.id;
               return (
@@ -536,14 +618,21 @@ export default function App() {
                   type="button"
                   onClick={() => setRoute(item.id)}
                   aria-current={active ? 'page' : undefined}
-                  className={`flex min-h-[42px] w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors whitespace-nowrap ${
+                  className={`flex min-h-[42px] w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors whitespace-nowrap ${
                     active
                       ? 'bg-amber-50 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300'
                       : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
                   }`}
                 >
-                  <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>{item.label}</span>
+                  <span className="flex items-center gap-3">
+                    <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>{item.label}</span>
+                  </span>
+                  {item.id === 'history' && foundKeys.length > 0 && (
+                    <span className="font-mono text-xs font-bold text-emerald-700 tabular-nums dark:text-emerald-400">
+                      {foundKeys.length}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -551,16 +640,16 @@ export default function App() {
         </div>
 
         <div className="border-t border-slate-200 px-2 pt-4 text-xs text-slate-500 whitespace-nowrap dark:border-slate-800 dark:text-slate-400">
-          Offline secp256k1 · No key storage
+          Offline secp256k1 · Power-safe vault
         </div>
       </aside>
 
       {/* Main Content Shell */}
-      <div className="flex min-w-0 flex-1 flex-col pb-16 md:pb-0">
-        <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-4 border-b border-slate-200 bg-white/95 px-4 backdrop-blur-sm md:h-16 md:px-8 dark:border-slate-800 dark:bg-slate-900/95">
-          <div className="flex min-w-0 items-center gap-3">
-            <span className="text-sm font-bold tracking-tight text-slate-900 whitespace-nowrap md:hidden dark:text-slate-100">
-              BTC Puzzle Offline
+      <div className="flex min-w-0 flex-1 flex-col pb-20 md:pb-0">
+        <header className="safe-top sticky top-0 z-20 flex h-14 items-center justify-between gap-2 border-b border-slate-200 bg-white/95 px-3.5 backdrop-blur-sm md:h-16 md:px-8 dark:border-slate-800 dark:bg-slate-900/95">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span className="truncate text-sm font-bold tracking-tight text-slate-900 md:hidden dark:text-slate-100">
+              BTC Puzzle
             </span>
             <span className="hidden truncate text-sm font-medium text-slate-600 md:inline dark:text-slate-400">
               <span>Workspace / </span>
@@ -568,176 +657,196 @@ export default function App() {
             </span>
           </div>
 
-          <div className="flex shrink-0 items-center gap-2.5">
+          <div className="flex shrink-0 items-center gap-2">
             <PWAInstallButton variant="compact" />
+
             {isRunning ? (
               <button
                 type="button"
                 onClick={handleStopScan}
-                className="inline-flex min-h-[38px] items-center gap-2 rounded-lg bg-red-600 px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-red-700 whitespace-nowrap shrink-0"
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-red-600 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-red-700 whitespace-nowrap shrink-0"
               >
                 <Square className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Stop Scan</span>
+                <span>Stop</span>
               </button>
             ) : form.validation.isValid ? (
               <button
                 type="button"
                 onClick={handleStartScan}
-                className="inline-flex min-h-[38px] items-center gap-2 rounded-lg bg-amber-700 px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-amber-800 whitespace-nowrap shrink-0 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400"
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-amber-700 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-amber-800 whitespace-nowrap shrink-0 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400"
               >
                 <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Start Verification</span>
+                <span>Start Scan</span>
               </button>
             ) : (
               <button
                 type="button"
                 onClick={() => setRoute('configure')}
-                className="inline-flex min-h-[38px] items-center gap-2 rounded-lg bg-slate-900 px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-slate-800 whitespace-nowrap shrink-0 dark:bg-slate-100 dark:text-slate-950 dark:hover:bg-slate-200"
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-slate-800 whitespace-nowrap shrink-0 dark:bg-slate-100 dark:text-slate-950 dark:hover:bg-slate-200"
               >
                 <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Configure Range</span>
+                <span>Configure</span>
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => setRoute('settings')}
+              aria-label="Open Settings"
+              aria-current={route === 'settings' ? 'page' : undefined}
+              className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border transition-colors md:hidden ${
+                route === 'settings'
+                  ? 'border-amber-500 bg-amber-50 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300'
+                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+              }`}
+            >
+              <Settings className="h-4 w-4" aria-hidden="true" />
+            </button>
           </div>
         </header>
 
         <OfflineIndicator />
 
-        <main className="mx-auto w-full max-w-6xl flex-1 p-4 md:p-8">
+        <main className="mx-auto w-full max-w-6xl flex-1 p-3.5 md:p-8">
           <div key={route} className="animate-route-in">
-          {route === 'dashboard' && (
-            <DashboardScreen
-              session={session}
-              form={form}
-              savedCheckpoint={savedCheckpoint}
-              autoSaveIntervalSeconds={preferences.autoSaveIntervalSeconds}
-              onStartScan={handleStartScan}
-              onStopScan={handleStopScan}
-              onClearMatch={handleClearMatch}
-              onOpenConfigure={() => setRoute('configure')}
-              onResumeCheckpoint={handleResumeCheckpoint}
-              onDiscardCheckpoint={handleDiscardCheckpoint}
-              onManualSaveCheckpoint={handleManualSaveCheckpoint}
-              onAutoSaveIntervalChange={handleAutoSaveIntervalChange}
-            />
-          )}
+            {route === 'dashboard' && (
+              <DashboardScreen
+                session={session}
+                form={form}
+                maxCores={maxCores}
+                foundKeysCount={foundKeys.length}
+                savedCheckpoint={savedCheckpoint}
+                autoSaveIntervalSeconds={preferences.autoSaveIntervalSeconds}
+                onStartScan={handleStartScan}
+                onStopScan={handleStopScan}
+                onClearMatch={handleClearMatch}
+                onOpenConfigure={() => setRoute('configure')}
+                onOpenHistory={() => setRoute('history')}
+                onMaxPower={handleMaxPower}
+                onResumeCheckpoint={handleResumeCheckpoint}
+                onDiscardCheckpoint={handleDiscardCheckpoint}
+                onManualSaveCheckpoint={handleManualSaveCheckpoint}
+                onAutoSaveIntervalChange={handleAutoSaveIntervalChange}
+              />
+            )}
 
-          {route === 'configure' && (
-            <ConfigureScreen
-              form={form}
-              maxCores={maxCores}
-              telemetry={session.telemetry}
-              isRunning={isRunning}
-              onLabelChange={(value) => updateFormFields((p) => ({ ...p, label: value }))}
-              onAddressChange={(value) =>
-                updateFormFields((p) => ({ ...p, address: value, source: 'USER_CUSTOM' }))
-              }
-              onStartHexChange={(value) => updateFormFields((p) => ({ ...p, startHex: value }))}
-              onEndHexChange={(value) => updateFormFields((p) => ({ ...p, endHex: value }))}
-              onModeChange={(mode) => {
-                const suggested = mode === 'NORMAL' ? 1 : maxCores;
-                updateFormFields((p) => ({ ...p, mode, workerCount: suggested }));
-              }}
-              onStrategyChange={(strategy) => updateFormFields((p) => ({ ...p, strategy }))}
-              onWorkerCountChange={(count) =>
-                updateFormFields((p) => ({
-                  ...p,
-                  workerCount: Math.max(1, Math.min(count, maxCores)),
-                }))
-              }
-              onUseWebGpuChange={(useWebGpu) => updateFormFields((p) => ({ ...p, useWebGpu }))}
-              onMaxPower={() =>
-                updateFormFields((p) => ({
-                  ...p,
-                  mode: 'ULTRA',
-                  workerCount: maxCores,
-                }))
-              }
-              onAuthorizationChange={(confirmed) => {
-                updateFormFields((p) => ({ ...p, authorizationConfirmed: confirmed }));
-                setPreferences((prev) => ({ ...prev, authorizationConfirmed: confirmed }));
-              }}
-              onLoadVector10={handleLoadVector10}
-              onStartScan={handleStartScan}
-            />
-          )}
+            {route === 'configure' && (
+              <ConfigureScreen
+                form={form}
+                maxCores={maxCores}
+                telemetry={session.telemetry}
+                isRunning={isRunning}
+                onLabelChange={(value) => updateFormFields((p) => ({ ...p, label: value }))}
+                onAddressChange={(value) =>
+                  updateFormFields((p) => ({ ...p, address: value, source: 'USER_CUSTOM' }))
+                }
+                onStartHexChange={(value) => updateFormFields((p) => ({ ...p, startHex: value }))}
+                onEndHexChange={(value) => updateFormFields((p) => ({ ...p, endHex: value }))}
+                onModeChange={(mode) => {
+                  const suggested = mode === 'NORMAL' ? 1 : maxCores;
+                  updateFormFields((p) => ({ ...p, mode, workerCount: suggested }));
+                }}
+                onStrategyChange={(strategy) => updateFormFields((p) => ({ ...p, strategy }))}
+                onWorkerCountChange={(count) =>
+                  updateFormFields((p) => ({
+                    ...p,
+                    workerCount: Math.max(1, Math.min(count, maxCores)),
+                  }))
+                }
+                onUseWebGpuChange={(useWebGpu) => updateFormFields((p) => ({ ...p, useWebGpu }))}
+                onMaxPower={handleMaxPower}
+                onAuthorizationChange={(confirmed) => {
+                  updateFormFields((p) => ({ ...p, authorizationConfirmed: confirmed }));
+                  setPreferences((prev) => ({ ...prev, authorizationConfirmed: confirmed }));
+                }}
+                onLoadVector10={handleLoadVector10}
+                onOpenSplitter={() => setRoute('splitter')}
+                onStartScan={handleStartScan}
+              />
+            )}
 
-          {route === 'library' && (
-            <PuzzleLibraryScreen
-              allPuzzles={allPuzzles}
-              filteredPuzzles={filteredPuzzles}
-              query={searchQuery}
-              filter={puzzleFilter}
-              importBanner={importBanner}
-              onQueryChange={setSearchQuery}
-              onFilterChange={setPuzzleFilter}
-              onSelectPuzzle={handleSelectPuzzle}
-              onSplitPuzzle={handleSplitPuzzle}
-              onImportCsvText={handleImportCsvText}
-              onDismissBanner={() => setImportBanner(null)}
-              onClearCustomPuzzles={handleClearCustomPuzzles}
-            />
-          )}
+            {route === 'library' && (
+              <PuzzleLibraryScreen
+                allPuzzles={allPuzzles}
+                filteredPuzzles={filteredPuzzles}
+                query={searchQuery}
+                filter={puzzleFilter}
+                importBanner={importBanner}
+                onQueryChange={setSearchQuery}
+                onFilterChange={setPuzzleFilter}
+                onSelectPuzzle={handleSelectPuzzle}
+                onSplitPuzzle={handleSplitPuzzle}
+                onOpenSplitter={() => setRoute('splitter')}
+                onImportCsvText={handleImportCsvText}
+                onDismissBanner={() => setImportBanner(null)}
+                onClearCustomPuzzles={handleClearCustomPuzzles}
+              />
+            )}
 
-          {route === 'splitter' && (
-            <RangeSplitterScreen
-              key={splitterSeed?.key ?? 'default'}
-              initialRange={splitterSeed}
-              activeFormRange={{
-                startHex: form.startHex,
-                endHex: form.endHex,
-                address: form.address,
-              }}
-              onUseSliceInVerify={handleUseSliceInVerify}
-            />
-          )}
+            {route === 'splitter' && (
+              <RangeSplitterScreen
+                key={splitterSeed?.key ?? 'default'}
+                initialRange={splitterSeed}
+                activeFormRange={{
+                  startHex: form.startHex,
+                  endHex: form.endHex,
+                  address: form.address,
+                }}
+                onUseSliceInVerify={handleUseSliceInVerify}
+              />
+            )}
 
-          {route === 'history' && (
-            <HistoryScreen
-              entries={history}
-              onClearHistory={handleClearHistory}
-              onOpenConfigure={() => setRoute('configure')}
-            />
-          )}
+            {route === 'history' && (
+              <HistoryScreen
+                foundKeys={foundKeys}
+                entries={history}
+                onClearHistory={handleClearHistory}
+                onRemoveFoundKey={handleRemoveFoundKey}
+                onOpenConfigure={() => setRoute('configure')}
+              />
+            )}
 
-          {route === 'settings' && (
-            <SettingsScreen
-              preferences={preferences}
-              maxCores={maxCores}
-              onThemeChange={handleThemeChange}
-              onDefaultModeChange={handleDefaultModeChange}
-              onDefaultStrategyChange={handleDefaultStrategyChange}
-              onDefaultWorkersChange={handleDefaultWorkersChange}
-              onAutoSaveIntervalChange={handleAutoSaveIntervalChange}
-              onUseWebGpuChange={handleDefaultWebGpuChange}
-            />
-          )}
+            {route === 'settings' && (
+              <SettingsScreen
+                preferences={preferences}
+                maxCores={maxCores}
+                onThemeChange={handleThemeChange}
+                onDefaultModeChange={handleDefaultModeChange}
+                onDefaultStrategyChange={handleDefaultStrategyChange}
+                onDefaultWorkersChange={handleDefaultWorkersChange}
+                onAutoSaveIntervalChange={handleAutoSaveIntervalChange}
+                onUseWebGpuChange={handleDefaultWebGpuChange}
+              />
+            )}
           </div>
         </main>
       </div>
 
-      {/* Mobile Bottom Navigation (height 56px + top bar 56px = 112px < 15% of 844px) */}
+      {/* Roomy 4-Tab Android Mobile Bottom Navigation */}
       <nav
         aria-label="Mobile navigation"
-        className="fixed inset-x-0 bottom-0 z-20 flex h-14 items-center justify-around border-t border-slate-200 bg-white px-1 md:hidden dark:border-slate-800 dark:bg-slate-900"
+        className="safe-bottom fixed inset-x-0 bottom-0 z-20 flex min-h-[60px] items-center justify-around border-t border-slate-200 bg-white/95 px-2 backdrop-blur-sm md:hidden dark:border-slate-800 dark:bg-slate-900/95"
       >
-        {NAV_ITEMS.map((item) => {
+        {MOBILE_NAV_ITEMS.map((item) => {
           const Icon = item.icon;
           const active = route === item.id;
+          const showVaultCount = item.id === 'history' && foundKeys.length > 0;
           return (
             <button
               key={item.id}
               type="button"
               onClick={() => setRoute(item.id)}
               aria-current={active ? 'page' : undefined}
-              className={`flex min-h-[44px] flex-1 flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+              className={`relative flex min-h-[48px] flex-1 flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] font-semibold transition-colors ${
                 active
                   ? 'text-amber-700 dark:text-amber-400'
                   : 'text-slate-600 dark:text-slate-400'
               }`}
             >
-              <Icon className="h-4 w-4" aria-hidden="true" />
-              <span className="whitespace-nowrap">{item.label}</span>
+              <Icon className="h-5 w-5" aria-hidden="true" />
+              <span className="whitespace-nowrap">
+                {showVaultCount ? `${item.label} (${foundKeys.length})` : item.label}
+              </span>
             </button>
           );
         })}

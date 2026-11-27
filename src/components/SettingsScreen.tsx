@@ -284,16 +284,16 @@ export function SettingsScreen({
         </h2>
         <ul className="mt-3 space-y-2 text-sm text-slate-600 dark:text-slate-400">
           <li>
-            Offline by design: all secp256k1 point arithmetic, SHA-256/RIPEMD-160 hashing, and CSV imports execute locally in your browser.
+            Offline by design: all secp256k1 point arithmetic, SHA-256/RIPEMD-160 hashing, and CSV imports execute 100% locally on your device without external servers.
           </li>
           <li>
-            Zero secret persistence: discovered private key scalars and compressed WIF strings live exclusively in transient React session state and are never written to localStorage or audit history.
+            Power-off-safe Found Keys Vault: matched private keys (Hex &amp; WIF) and scan checkpoints are written redundantly to localStorage, IndexedDB, and Android synchronous native storage so they survive power-offs and restarts.
           </li>
           <li>
-            Bundled datasets reflect static historical snapshots of the Bitcoin Puzzle transaction; BTC balances are reference metadata and are not fetched live.
+            Android background engine: uses a foreground dataSync service, WakeLock, and a Termux-style status-bar notification with live rate &amp; a Stop button so scanning continues reliably while minimized.
           </li>
           <li>
-            Only verify puzzles, test vectors, or address ranges you own or are explicitly authorized to test.
+            Bundled datasets reflect static historical snapshots of the Bitcoin Puzzle transaction; only verify puzzles or address ranges you own or are explicitly authorized to test.
           </li>
         </ul>
       </section>

@@ -9,6 +9,11 @@
 
   html {
     font-family: var(--font-sans);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    overflow-x: hidden;
   }
 
   code, pre, .font-mono {
@@ -19,6 +24,14 @@
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
 @keyframes routeFadeIn {

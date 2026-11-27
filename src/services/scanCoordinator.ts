@@ -33,6 +33,22 @@ import {
 } from '../domain/progressMetrics';
 import { splitScanRange } from '../domain/splitRange';
 import type { WorkerOutgoingMessage } from '../workers/scanWorker';
+import {
+  notifyNativeMatchFound,
+  startNativeForegroundScan,
+  stopNativeForegroundScan,
+  subscribeNativeStopRequested,
+  updateNativeForegroundNotification,
+} from './nativeScannerBridge';
+
+function formatElapsedForNotification(millis: number): string {
+  const totalSec = Math.max(0, Math.floor(millis / 1000));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
 
 export async function readDeviceTelemetry(): Promise<DeviceTelemetry> {
   const cpuCores = Math.max(1, navigator.hardwareConcurrency || 4);
@@ -73,6 +89,7 @@ export interface ScanCallbacks {
   onStateChange: (updater: (prev: ScanSessionState) => ScanSessionState) => void;
   onCompleteRecord: (entry: ScanHistoryEntry) => void;
   onStoppedCheckpoint?: (checkpoint: ScanCheckpoint) => void;
+  getFoundCount?: () => number;
 }
 
 export class ScanCoordinator {
@@ -83,6 +100,7 @@ export class ScanCoordinator {
   private active = false;
   private snapshotBuilder: (() => ScanCheckpoint) | null = null;
   private gpuAbortFlag = false;
+  private unsubNativeStop: (() => void) | null = null;
 
   getCheckpointSnapshot(): ScanCheckpoint | null {
     if (!this.active || !this.snapshotBuilder) return null;
@@ -298,6 +316,30 @@ export class ScanCoordinator {
       // WakeLock not supported
     }
 
+    // Start Android Foreground Service + Termux-style persistent progress notification
+    const initialSnapNotif = buildProgressSnapshot();
+    void startNativeForegroundScan({
+      label: request.label,
+      workerCount: slices.length,
+      keysPerSecond: 0,
+      keysChecked: initialSnapNotif.totalChecked,
+      progressLabel: isRandomLike
+        ? `${visitedBucketsCount}/100 zones`
+        : initialSnapNotif.progressPercentLabel,
+      elapsedText: formatElapsedForNotification(baseElapsedMillis),
+      foundCount: callbacks.getFoundCount?.() ?? 0,
+    });
+
+    void subscribeNativeStopRequested(() => {
+      this.stop();
+    }).then((unsub) => {
+      if (this.active) {
+        this.unsubNativeStop = unsub;
+      } else {
+        unsub();
+      }
+    });
+
     const initialSnap = buildProgressSnapshot();
     callbacks.onStateChange((prev) => ({
       ...prev,
@@ -383,6 +425,14 @@ export class ScanCoordinator {
         callbacks.onStoppedCheckpoint(finalCheckpoint);
       }
 
+      if (outcome === 'MATCH_FOUND' && matchResult) {
+        void notifyNativeMatchFound({
+          label: request.label,
+          address: request.targetAddress,
+          foundCount: (callbacks.getFoundCount?.() ?? 0) + 1,
+        });
+      }
+
       callbacks.onCompleteRecord({
         id: `${wallStart}-${Math.random().toString(36).slice(2, 8)}`,
         timestampMillis: wallStart,
@@ -398,12 +448,17 @@ export class ScanCoordinator {
         outcome,
         source: request.source,
         note,
+        foundPrivateKeyHex: matchResult?.privateKeyHex,
+        foundWifCompressed: matchResult?.wifCompressed,
       });
     };
 
+    let lastNativeNotifMillis = performance.now();
+
     this.monitorTimer = window.setInterval(() => {
       if (settled) return;
-      const sessionElapsed = Math.max(1, Math.round(performance.now() - startTime));
+      const now = performance.now();
+      const sessionElapsed = Math.max(1, Math.round(now - startTime));
       const totalElapsed = baseElapsedMillis + sessionElapsed;
       const rate = (sessionKeysChecked * 1000) / sessionElapsed;
       const snap = buildProgressSnapshot();
@@ -422,7 +477,22 @@ export class ScanCoordinator {
         visitedBucketsCount,
         recentRandomJumps: [...recentRandomJumps],
       }));
-    }, 100);
+
+      if (now - lastNativeNotifMillis >= 1000) {
+        lastNativeNotifMillis = now;
+        void updateNativeForegroundNotification({
+          label: request.label,
+          workerCount: slices.length,
+          keysPerSecond: Math.round(rate),
+          keysChecked: snap.totalChecked,
+          progressLabel: isRandomLike
+            ? `${visitedBucketsCount}/100 zones (${snap.progressPercentLabel})`
+            : snap.progressPercentLabel,
+          elapsedText: formatElapsedForNotification(totalElapsed),
+          foundCount: callbacks.getFoundCount?.() ?? 0,
+        });
+      }
+    }, 250);
 
     // Optional WebGPU hardware co-processor loop for Zero-Overlap large blocks (scans tail blocks descending)
     if (request.useWebGpu && isZeroOverlap && permutationSeedHex) {
@@ -675,6 +745,11 @@ export class ScanCoordinator {
     this.active = false;
     this.gpuAbortFlag = true;
     this.snapshotBuilder = null;
+    if (this.unsubNativeStop) {
+      this.unsubNativeStop();
+      this.unsubNativeStop = null;
+    }
+    void stopNativeForegroundScan();
     if (this.monitorTimer !== null) {
       window.clearInterval(this.monitorTimer);
       this.monitorTimer = null;

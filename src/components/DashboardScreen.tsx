@@ -3,20 +3,22 @@ import {
   Activity,
   BookmarkCheck,
   Check,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Copy,
   Cpu,
   Gauge,
-  HardDrive,
   Hash,
+  KeyRound,
   Percent,
   Play,
   RotateCcw,
   Save,
-  ShieldCheck,
   SlidersHorizontal,
   Square,
   Trash2,
+  Zap,
 } from 'lucide-react';
 import type {
   AutoSaveIntervalSeconds,
@@ -28,12 +30,16 @@ import type { ConfigureFormState } from '../domain/formState';
 interface DashboardScreenProps {
   session: ScanSessionState;
   form: ConfigureFormState;
+  maxCores: number;
+  foundKeysCount: number;
   savedCheckpoint: ScanCheckpoint | null;
   autoSaveIntervalSeconds: AutoSaveIntervalSeconds;
   onStartScan: () => void;
   onStopScan: () => void;
   onClearMatch: () => void;
   onOpenConfigure: () => void;
+  onOpenHistory: () => void;
+  onMaxPower: () => void;
   onResumeCheckpoint: () => void;
   onDiscardCheckpoint: () => void;
   onManualSaveCheckpoint: () => void;
@@ -51,8 +57,8 @@ function formatDuration(millis: number): string {
 
 function formatCompactHex(hex: string): string {
   if (!hex) return '—';
-  if (hex.length <= 22) return hex;
-  return `${hex.slice(0, 10)}…${hex.slice(-10)}`;
+  if (hex.length <= 20) return hex;
+  return `${hex.slice(0, 8)}…${hex.slice(-8)}`;
 }
 
 function formatTimeOfDay(millis: number): string {
@@ -67,11 +73,11 @@ const AUTOSAVE_INTERVALS: AutoSaveIntervalSeconds[] = [5, 10, 30, 60];
 
 const STATUS_LABELS: Record<ScanSessionState['status'], { text: string; tone: string }> = {
   IDLE: {
-    text: 'Idle',
+    text: 'Ready',
     tone: 'text-slate-700 dark:text-slate-300',
   },
   RUNNING: {
-    text: 'Running',
+    text: 'Scanning',
     tone: 'text-amber-700 dark:text-amber-400',
   },
   MATCH_FOUND: {
@@ -79,11 +85,11 @@ const STATUS_LABELS: Record<ScanSessionState['status'], { text: string; tone: st
     tone: 'text-emerald-700 dark:text-emerald-400',
   },
   COMPLETED_NO_MATCH: {
-    text: 'Completed (No Match)',
+    text: 'Completed',
     tone: 'text-slate-700 dark:text-slate-300',
   },
   STOPPED: {
-    text: 'Stopped',
+    text: 'Paused',
     tone: 'text-amber-700 dark:text-amber-400',
   },
   ERROR: {
@@ -95,68 +101,186 @@ const STATUS_LABELS: Record<ScanSessionState['status'], { text: string; tone: st
 export function DashboardScreen({
   session,
   form,
+  maxCores,
+  foundKeysCount,
   savedCheckpoint,
   autoSaveIntervalSeconds,
   onStartScan,
   onStopScan,
   onClearMatch,
   onOpenConfigure,
+  onOpenHistory,
+  onMaxPower,
   onResumeCheckpoint,
   onDiscardCheckpoint,
   onManualSaveCheckpoint,
   onAutoSaveIntervalChange,
 }: DashboardScreenProps) {
-  const [copiedWif, setCopiedWif] = useState(false);
+  const [copiedField, setCopiedField] = useState<'hex' | 'wif' | null>(null);
+  const [showWorkers, setShowWorkers] = useState(false);
+
   const isRunning = session.status === 'RUNNING';
   const statusMeta = STATUS_LABELS[session.status];
   const hasActiveOrFinishedTrace = isRunning || session.workerLocations.length > 0;
   const isZeroOverlapSession = session.strategy === 'ZERO_OVERLAP';
   const isRandomLike = session.strategy === 'RANDOM' || isZeroOverlapSession;
-  const strategyDisplayName = isZeroOverlapSession
-    ? 'Zero-Overlap'
-    : session.strategy === 'RANDOM'
-      ? 'Random'
-      : 'Linear';
+  const isMaxPower = form.mode === 'ULTRA' && form.workerCount === maxCores;
+
   const progressValuePercent =
     session.progressFraction !== null
       ? Math.max(0, Math.min(100, session.progressFraction * 100))
       : 0;
 
-  const handleCopyWif = async (wif: string) => {
+  const handleCopy = async (value: string, field: 'hex' | 'wif') => {
     try {
-      await navigator.clipboard.writeText(wif);
-      setCopiedWif(true);
-      window.setTimeout(() => setCopiedWif(false), 2000);
+      await navigator.clipboard.writeText(value);
+      setCopiedField(field);
+      window.setTimeout(() => setCopiedField(null), 2000);
     } catch {
-      // Fallback ignored in restricted clipboard contexts
+      // Ignore clipboard restriction
     }
   };
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-            Verification Dashboard
-          </h1>
-          <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-            Local secp256k1 key-range verification, real-time position tracking, and persistent progress checkpoints.
-          </p>
-        </div>
-        <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
-          <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
-          <span>Client-only execution · Auto-saved locally · Zero key storage</span>
-        </div>
-      </div>
+    <div className="space-y-4 md:space-y-6">
+      {/* Match Found Card — Saved permanently to History Vault */}
+      {session.matchResult && (
+        <section
+          aria-labelledby="match-found-heading"
+          data-testid="session-match-card"
+          className="rounded-2xl border border-emerald-300 bg-emerald-50/80 p-4 md:p-6 dark:border-emerald-800 dark:bg-emerald-950/35"
+        >
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <KeyRound
+                  className="h-5 w-5 shrink-0 text-emerald-700 dark:text-emerald-400"
+                  aria-hidden="true"
+                />
+                <h2
+                  id="match-found-heading"
+                  className="text-base font-bold text-emerald-950 dark:text-emerald-100"
+                >
+                  Key Match Found &amp; Saved
+                </h2>
+              </div>
+              <p className="mt-1 text-xs text-emerald-800 dark:text-emerald-300">
+                Permanently saved to History Vault so it remains safe even if the phone turns off.
+              </p>
+            </div>
 
-      {/* Saved Checkpoint Resume Banner */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleCopy(session.matchResult!.privateKeyHex, 'hex')}
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-emerald-300 bg-white px-3.5 py-2 text-xs font-semibold text-emerald-900 transition-colors hover:bg-emerald-100 whitespace-nowrap dark:border-emerald-700 dark:bg-slate-900 dark:text-emerald-200 dark:hover:bg-slate-800"
+              >
+                {copiedField === 'hex' ? (
+                  <>
+                    <Check className="h-4 w-4" aria-hidden="true" />
+                    <span>Copied Hex</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-4 w-4" aria-hidden="true" />
+                    <span>Copy Hex</span>
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopy(session.matchResult!.wifCompressed, 'wif')}
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-800 whitespace-nowrap dark:bg-emerald-600 dark:hover:bg-emerald-500"
+              >
+                {copiedField === 'wif' ? (
+                  <>
+                    <Check className="h-4 w-4" aria-hidden="true" />
+                    <span>Copied WIF</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-4 w-4" aria-hidden="true" />
+                    <span>Copy WIF</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          <dl className="mt-4 space-y-2.5 border-t border-emerald-200 pt-3.5 text-xs dark:border-emerald-800/70">
+            <div>
+              <dt className="font-medium text-emerald-900 dark:text-emerald-300">Address</dt>
+              <dd className="mt-0.5 break-all font-mono text-emerald-950 select-all dark:text-emerald-100">
+                {session.matchResult.address}
+              </dd>
+            </div>
+            <div>
+              <dt className="font-medium text-emerald-900 dark:text-emerald-300">Private Key (Hex)</dt>
+              <dd className="mt-0.5 break-all font-mono text-emerald-950 select-all dark:text-emerald-100">
+                {session.matchResult.privateKeyHex}
+              </dd>
+            </div>
+            <div>
+              <dt className="font-medium text-emerald-900 dark:text-emerald-300">WIF (Compressed)</dt>
+              <dd className="mt-0.5 break-all font-mono text-emerald-950 select-all dark:text-emerald-100">
+                {session.matchResult.wifCompressed}
+              </dd>
+            </div>
+          </dl>
+
+          <div className="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-emerald-200 pt-3 dark:border-emerald-800/70">
+            <button
+              type="button"
+              onClick={onOpenHistory}
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-emerald-300 bg-white px-4 py-2 text-xs font-semibold text-emerald-900 transition-colors hover:bg-emerald-100 whitespace-nowrap dark:border-emerald-700 dark:bg-slate-900 dark:text-emerald-200"
+            >
+              <span>Open History Vault</span>
+            </button>
+            <button
+              type="button"
+              onClick={onClearMatch}
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-emerald-300 bg-white px-4 py-2 text-xs font-semibold text-emerald-900 transition-colors hover:bg-emerald-100 whitespace-nowrap dark:border-emerald-700 dark:bg-slate-900 dark:text-emerald-200"
+            >
+              <Trash2 className="h-4 w-4" aria-hidden="true" />
+              <span>Dismiss Card</span>
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Compact Vault Quick Link when saved keys exist */}
+      {!session.matchResult && foundKeysCount > 0 && (
+        <div
+          data-testid="vault-summary-banner"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-300 bg-emerald-50/70 px-4 py-3 dark:border-emerald-800 dark:bg-emerald-950/30"
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <KeyRound
+              className="h-4 w-4 shrink-0 text-emerald-700 dark:text-emerald-400"
+              aria-hidden="true"
+            />
+            <span className="text-xs font-semibold text-emerald-950 dark:text-emerald-100">
+              {foundKeysCount} saved key{foundKeysCount === 1 ? '' : 's'} secured in History Vault
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenHistory}
+            className="inline-flex min-h-[40px] items-center rounded-xl bg-emerald-700 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-800 whitespace-nowrap dark:bg-emerald-600 dark:hover:bg-emerald-500"
+          >
+            View Keys
+          </button>
+        </div>
+      )}
+
+      {/* Saved Checkpoint Resume Card */}
       {savedCheckpoint && !isRunning && (
         <section
           aria-labelledby="saved-checkpoint-heading"
           data-testid="saved-checkpoint-card"
-          className="rounded-xl border border-amber-300 bg-amber-50/70 p-5 transition-colors dark:border-amber-700/70 dark:bg-amber-950/30"
+          className="rounded-2xl border border-amber-300 bg-amber-50/75 p-4 md:p-5 dark:border-amber-700/70 dark:bg-amber-950/30"
         >
-          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0 space-y-1">
               <div className="flex items-center gap-2">
                 <BookmarkCheck
@@ -167,49 +291,37 @@ export function DashboardScreen({
                   id="saved-checkpoint-heading"
                   className="text-sm font-semibold text-slate-900 dark:text-slate-100"
                 >
-                  Saved Checkpoint Available
+                  Resume Paused Scan
                 </h2>
               </div>
-              <p className="text-xs font-medium text-slate-800 dark:text-slate-200">
-                {savedCheckpoint.label} ·{' '}
-                {savedCheckpoint.strategy === 'ZERO_OVERLAP'
-                  ? 'Zero-Overlap'
-                  : savedCheckpoint.strategy === 'RANDOM'
-                    ? 'Random'
-                    : 'Linear'}{' '}
-                · {savedCheckpoint.workerCount} worker{savedCheckpoint.workerCount === 1 ? '' : 's'}
+              <p className="truncate text-xs font-medium text-slate-800 dark:text-slate-200">
+                {savedCheckpoint.label} · {savedCheckpoint.workerCount} thread
+                {savedCheckpoint.workerCount === 1 ? '' : 's'}
               </p>
               <p className="font-mono text-xs text-slate-600 tabular-nums dark:text-slate-400">
-                {savedCheckpoint.keysChecked.toLocaleString()} keys checked
-                {savedCheckpoint.strategy === 'RANDOM' ||
-                savedCheckpoint.strategy === 'ZERO_OVERLAP'
-                  ? ` · ${savedCheckpoint.visitedBucketsCount}/100 zones`
-                  : ''}{' '}
-                · Elapsed {formatDuration(savedCheckpoint.elapsedMillis)} · Saved{' '}
+                {savedCheckpoint.keysChecked.toLocaleString()} keys ·{' '}
+                {formatDuration(savedCheckpoint.elapsedMillis)} ·{' '}
                 {formatTimeOfDay(savedCheckpoint.savedAtMillis)}
-              </p>
-              <p className="truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                Range: 0x{formatCompactHex(savedCheckpoint.startHex)} .. 0x{formatCompactHex(savedCheckpoint.endHex)}
               </p>
             </div>
 
-            <div className="flex shrink-0 flex-wrap items-center gap-2.5">
+            <div className="flex shrink-0 items-center gap-2">
               <button
                 type="button"
                 onClick={onResumeCheckpoint}
                 data-testid="resume-checkpoint-button"
-                className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-amber-700 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-amber-800 whitespace-nowrap shrink-0 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400"
+                className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl bg-amber-700 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-amber-800 whitespace-nowrap sm:flex-initial dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400"
               >
-                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Resume Progress</span>
+                <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                <span>Resume</span>
               </button>
               <button
                 type="button"
                 onClick={onDiscardCheckpoint}
                 data-testid="discard-checkpoint-button"
-                className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
               >
-                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <Trash2 className="h-4 w-4" aria-hidden="true" />
                 <span>Discard</span>
               </button>
             </div>
@@ -217,17 +329,17 @@ export function DashboardScreen({
         </section>
       )}
 
-      {/* Operation Status & Real Progress Focal Card */}
+      {/* Main Scanner Control & Live Metrics Card */}
       <section
         aria-labelledby="operation-status-heading"
-        className="rounded-xl border border-slate-200 bg-white p-5 transition-colors md:p-6 dark:border-slate-800 dark:bg-slate-900"
+        className="rounded-2xl border border-slate-200 bg-white p-4 md:p-6 dark:border-slate-800 dark:bg-slate-900"
       >
-        <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
-            <div className="flex items-center gap-2.5">
+            <div className="flex items-center gap-2">
               <span
                 aria-hidden="true"
-                className={`h-2.5 w-2.5 rounded-full ${
+                className={`h-2.5 w-2.5 shrink-0 rounded-full ${
                   isRunning
                     ? 'animate-pulse bg-amber-600 dark:bg-amber-400'
                     : session.status === 'MATCH_FOUND'
@@ -235,153 +347,79 @@ export function DashboardScreen({
                       : 'bg-slate-300 dark:bg-slate-700'
                 }`}
               />
-              <h2
+              <h1
                 id="operation-status-heading"
-                className="text-base font-semibold text-slate-900 dark:text-slate-100"
+                className="truncate text-base font-bold text-slate-900 md:text-lg dark:text-slate-100"
               >
-                Operation Status
-              </h2>
+                {session.activeLabel || form.label || 'Key Verification'}
+              </h1>
             </div>
             <p
-              className="mt-1 font-mono text-xs text-slate-600 tabular-nums dark:text-slate-400"
+              className="mt-1 truncate font-mono text-xs text-slate-600 tabular-nums dark:text-slate-400"
               data-testid="session-status-message"
             >
               {session.statusMessage}
             </p>
           </div>
-          <div className="text-right">
-            <span className="block text-xs text-slate-500 dark:text-slate-400">Current State</span>
-            <span
-              className={`text-sm font-semibold ${statusMeta.tone}`}
-              data-testid="session-status-label"
-            >
-              {statusMeta.text}
-            </span>
-          </div>
+          <span
+            className={`shrink-0 text-xs font-bold uppercase tracking-wide ${statusMeta.tone}`}
+            data-testid="session-status-label"
+          >
+            {statusMeta.text}
+          </span>
         </div>
 
-        {/* Auto-Save Checkpoint Control Bar while Running (or shows saved timestamp when stopped) */}
-        {(isRunning || session.lastSavedMillis !== null) && (
-          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-xs dark:border-slate-800 dark:bg-slate-950/60">
-            <div className="flex items-center gap-2 text-slate-700 dark:text-slate-300">
-              <Save className="h-3.5 w-3.5 shrink-0 text-amber-700 dark:text-amber-400" aria-hidden="true" />
-              <span className="font-mono tabular-nums" data-testid="autosave-status-text">
-                Auto-save every {autoSaveIntervalSeconds}s ·{' '}
-                {session.lastSavedMillis !== null
-                  ? `Last saved ${formatTimeOfDay(session.lastSavedMillis)}`
-                  : 'Waiting for first checkpoint'}
-              </span>
-            </div>
-
-            {isRunning && (
-              <div className="flex flex-wrap items-center gap-2">
-                <div
-                  role="group"
-                  aria-label="Auto-save interval"
-                  className="inline-flex rounded-md bg-slate-200/70 p-0.5 dark:bg-slate-800"
-                >
-                  {AUTOSAVE_INTERVALS.map((sec) => {
-                    const active = autoSaveIntervalSeconds === sec;
-                    return (
-                      <button
-                        key={sec}
-                        type="button"
-                        aria-pressed={active}
-                        onClick={() => onAutoSaveIntervalChange(sec)}
-                        className={`rounded px-2 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
-                          active
-                            ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-950 dark:text-slate-100'
-                            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-                        }`}
-                      >
-                        {sec}s
-                      </button>
-                    );
-                  })}
-                </div>
-                <button
-                  type="button"
-                  onClick={onManualSaveCheckpoint}
-                  data-testid="save-now-button"
-                  className="inline-flex min-h-[30px] items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-800 transition-colors hover:bg-slate-100 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-                >
-                  <Save className="h-3 w-3" aria-hidden="true" />
-                  <span>Save Now</span>
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Real Keyspace Progress & Random Search Location Bar */}
+        {/* Progress Track */}
         {hasActiveOrFinishedTrace && (
-          <div className="mt-5 space-y-3 border-t border-slate-200 pt-4 dark:border-slate-800">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-semibold text-slate-800 dark:text-slate-200">
-                {isZeroOverlapSession
-                  ? 'Zero-Overlap Permutation Map & Zone Progress'
-                  : isRandomLike
-                    ? 'Random Search Map & Zone Progress'
-                    : 'Linear Verification Progress'}
+          <div className="mt-4 space-y-2 border-t border-slate-200 pt-4 dark:border-slate-800">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="font-medium text-slate-700 dark:text-slate-300">
+                {isRandomLike ? 'Keyspace Coverage' : 'Scan Progress'}
               </span>
               <span
                 className="font-mono font-semibold text-amber-700 tabular-nums dark:text-amber-400"
                 data-testid="progress-summary-label"
               >
                 {isRandomLike
-                  ? `${session.visitedBucketsCount} / 100 zones (${session.visitedBucketsCount}%) · Keys ${session.progressPercentLabel}`
-                  : `${session.progressPercentLabel}`}
+                  ? `${session.visitedBucketsCount}/100 zones · ${session.progressPercentLabel}`
+                  : session.progressPercentLabel}
               </span>
             </div>
 
             {isRandomLike ? (
-              <div className="space-y-2">
-                {/* 100-Zone Segmented Keyspace Map + Live Worker Markers */}
-                <div
-                  role="progressbar"
-                  aria-label="Random keyspace zones sampled"
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  aria-valuenow={session.visitedBucketsCount}
-                  data-testid="random-keyspace-map"
-                  className="relative h-6 w-full overflow-hidden rounded-lg border border-slate-200 bg-slate-100 dark:border-slate-800 dark:bg-slate-950"
-                >
-                  <div className="flex h-full w-full">
-                    {(session.visitedBuckets.length > 0
-                      ? session.visitedBuckets
-                      : Array.from({ length: 100 }, () => 0)
-                    ).map((hits, idx) => (
-                      <div
-                        key={idx}
-                        className={`h-full flex-1 border-r border-white/20 transition-colors duration-200 last:border-r-0 dark:border-slate-900/40 ${
-                          hits === 0
-                            ? 'bg-transparent'
-                            : hits === 1
-                              ? 'bg-amber-400/75 dark:bg-amber-500/45'
-                              : 'bg-amber-600 dark:bg-amber-400'
-                        }`}
-                      />
-                    ))}
-                  </div>
-
-                  {/* Live Worker Position Needles */}
-                  {session.workerLocations.map((loc) => (
+              <div
+                role="progressbar"
+                aria-label="Random keyspace zones sampled"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={session.visitedBucketsCount}
+                data-testid="random-keyspace-map"
+                className="relative h-5 w-full overflow-hidden rounded-lg border border-slate-200 bg-slate-100 dark:border-slate-800 dark:bg-slate-950"
+              >
+                <div className="flex h-full w-full">
+                  {(session.visitedBuckets.length > 0
+                    ? session.visitedBuckets
+                    : Array.from({ length: 100 }, () => 0)
+                  ).map((hits, idx) => (
                     <div
-                      key={loc.workerIndex}
-                      title={`Worker ${loc.workerIndex + 1}: 0x${loc.currentHex} (${(loc.positionRatio * 100).toFixed(2)}%)`}
-                      className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-slate-950 transition-[left] duration-150 ease-out dark:bg-white"
-                      style={{ left: `calc(${Math.max(0, Math.min(99.5, loc.positionRatio * 100))}% )` }}
+                      key={idx}
+                      className={`h-full flex-1 border-r border-white/20 last:border-r-0 dark:border-slate-900/40 ${
+                        hits === 0
+                          ? 'bg-transparent'
+                          : hits === 1
+                            ? 'bg-amber-400/75 dark:bg-amber-500/45'
+                            : 'bg-amber-600 dark:bg-amber-400'
+                      }`}
                     />
                   ))}
                 </div>
-
-                {/* Smooth Real Zone Coverage Fill Bar */}
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                {session.workerLocations.map((loc) => (
                   <div
-                    className="h-full bg-amber-600 transition-[width] duration-200 ease-out dark:bg-amber-500"
-                    style={{ width: `${Math.max(session.visitedBucketsCount > 0 ? 1 : 0, session.visitedBucketsCount)}%` }}
+                    key={loc.workerIndex}
+                    className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-slate-950 transition-[left] duration-150 ease-out dark:bg-white"
+                    style={{ left: `${Math.max(0, Math.min(99.5, loc.positionRatio * 100))}%` }}
                   />
-                </div>
+                ))}
               </div>
             ) : (
               <div
@@ -397,77 +435,43 @@ export function DashboardScreen({
                   className="h-full bg-amber-600 transition-[width] duration-150 ease-out dark:bg-amber-500"
                   style={{ width: `${Math.max(session.keysChecked > 0 ? 0.5 : 0, progressValuePercent)}%` }}
                 />
-                {session.workerLocations.map((loc) => (
-                  <div
-                    key={loc.workerIndex}
-                    title={`Worker ${loc.workerIndex + 1}: 0x${loc.currentHex}`}
-                    className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-slate-900/80 transition-[left] duration-150 ease-out dark:bg-white/90"
-                    style={{ left: `${Math.max(0, Math.min(99.5, loc.positionRatio * 100))}%` }}
-                  />
-                ))}
               </div>
             )}
-
-            <div className="flex items-center justify-between font-mono text-[10px] text-slate-400 dark:text-slate-500">
-              <span>0%</span>
-              <span>25%</span>
-              <span>50%</span>
-              <span>75%</span>
-              <span>100%</span>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-500 dark:text-slate-400">
-              <span className="truncate">Start: 0x{formatCompactHex(session.startHex)}</span>
-              {isRandomLike && (
-                <div className="flex flex-wrap items-center gap-3 font-sans text-[11px] text-slate-500 dark:text-slate-400">
-                  <span className="inline-flex items-center gap-1">
-                    <span className="h-2.5 w-2.5 rounded-xs border border-slate-300 bg-slate-100 dark:border-slate-700 dark:bg-slate-950" />
-                    Unvisited
-                  </span>
-                  <span className="inline-flex items-center gap-1">
-                    <span className="h-2.5 w-2.5 rounded-xs bg-amber-400/75 dark:bg-amber-500/45" />
-                    Sampled
-                  </span>
-                  <span className="inline-flex items-center gap-1">
-                    <span className="h-2.5 w-2.5 rounded-xs bg-amber-600 dark:bg-amber-400" />
-                    Dense
-                  </span>
-                </div>
-              )}
-              <span className="truncate text-right">End: 0x{formatCompactHex(session.endHex)}</span>
-            </div>
           </div>
         )}
 
-        <div className="mt-5 grid grid-cols-2 gap-3 border-t border-slate-200 pt-5 sm:grid-cols-4 dark:border-slate-800">
-          <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
-            <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-              <span>Keys Checked</span>
-              <Hash className="h-3.5 w-3.5 shrink-0 text-slate-400 dark:text-slate-500" aria-hidden="true" />
+        {/* 2x2 Mobile / 4-col Desktop Metrics */}
+        <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4 md:gap-3">
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+            <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+              <span>Checked</span>
+              <Hash className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
             </div>
             <span
-              className="mt-1.5 block font-mono text-lg font-semibold text-slate-900 tabular-nums dark:text-slate-100"
+              className="mt-1 block font-mono text-base font-bold text-slate-900 tabular-nums md:text-lg dark:text-slate-100"
               data-testid="keys-checked-metric"
             >
               {session.keysChecked.toLocaleString()}
             </span>
           </div>
-          <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
-            <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-              <span>Throughput</span>
-              <Gauge className="h-3.5 w-3.5 shrink-0 text-slate-400 dark:text-slate-500" aria-hidden="true" />
+
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+            <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+              <span>Speed</span>
+              <Gauge className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
             </div>
-            <span className="mt-1.5 block font-mono text-lg font-semibold text-slate-900 tabular-nums dark:text-slate-100">
+            <span className="mt-1 block font-mono text-base font-bold text-slate-900 tabular-nums md:text-lg dark:text-slate-100">
               {Math.round(session.keysPerSecond).toLocaleString()} k/s
             </span>
           </div>
-          <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
-            <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-              <span>{isRandomLike ? 'Zones Covered' : 'Exact Progress'}</span>
-              <Percent className="h-3.5 w-3.5 shrink-0 text-slate-400 dark:text-slate-500" aria-hidden="true" />
+
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+            <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+              <span>{isRandomLike ? 'Zones' : 'Progress'}</span>
+              <Percent className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
             </div>
             <span
-              className="mt-1.5 block font-mono text-lg font-semibold text-slate-900 tabular-nums dark:text-slate-100"
+              className="mt-1 block font-mono text-base font-bold text-slate-900 tabular-nums md:text-lg dark:text-slate-100"
               data-testid="exact-progress-metric"
             >
               {isRandomLike && session.workerLocations.length > 0
@@ -475,317 +479,248 @@ export function DashboardScreen({
                 : session.progressPercentLabel}
             </span>
           </div>
-          <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
-            <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-              <span>Elapsed Time</span>
-              <Clock className="h-3.5 w-3.5 shrink-0 text-slate-400 dark:text-slate-500" aria-hidden="true" />
+
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+            <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+              <span>Elapsed</span>
+              <Clock className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
             </div>
-            <span className="mt-1.5 block font-mono text-lg font-semibold text-slate-900 tabular-nums dark:text-slate-100">
+            <span className="mt-1 block font-mono text-base font-bold text-slate-900 tabular-nums md:text-lg dark:text-slate-100">
               {formatDuration(session.elapsedMillis)}
             </span>
           </div>
         </div>
+
+        {/* Auto-save status when active or paused */}
+        {(isRunning || session.lastSavedMillis !== null) && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950/60">
+            <div className="flex items-center gap-2 text-slate-700 dark:text-slate-300">
+              <Save className="h-3.5 w-3.5 shrink-0 text-amber-700 dark:text-amber-400" aria-hidden="true" />
+              <span className="font-mono tabular-nums" data-testid="autosave-status-text">
+                Save {autoSaveIntervalSeconds}s ·{' '}
+                {session.lastSavedMillis !== null
+                  ? formatTimeOfDay(session.lastSavedMillis)
+                  : 'Pending'}
+              </span>
+            </div>
+
+            {isRunning && (
+              <div className="flex items-center gap-2">
+                <div
+                  role="group"
+                  aria-label="Auto-save interval"
+                  className="inline-flex rounded-lg bg-slate-200/70 p-0.5 dark:bg-slate-800"
+                >
+                  {AUTOSAVE_INTERVALS.map((sec) => (
+                    <button
+                      key={sec}
+                      type="button"
+                      aria-pressed={autoSaveIntervalSeconds === sec}
+                      onClick={() => onAutoSaveIntervalChange(sec)}
+                      className={`min-h-[30px] rounded-md px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+                        autoSaveIntervalSeconds === sec
+                          ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-950 dark:text-slate-100'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      {sec}s
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={onManualSaveCheckpoint}
+                  data-testid="save-now-button"
+                  className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                >
+                  <span>Save</span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Primary Thumb-Friendly Action Row */}
+        <div className="mt-4 flex flex-wrap items-center gap-2.5">
+          {isRunning ? (
+            <button
+              type="button"
+              onClick={onStopScan}
+              className="inline-flex min-h-[48px] flex-1 items-center justify-center gap-2 rounded-xl bg-red-600 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-red-700 whitespace-nowrap"
+            >
+              <Square className="h-4 w-4" aria-hidden="true" />
+              <span>Stop Scan</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onStartScan}
+              disabled={!form.validation.isValid}
+              className="inline-flex min-h-[48px] flex-1 items-center justify-center gap-2 rounded-xl bg-amber-700 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-amber-800 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400"
+            >
+              <Play className="h-4 w-4" aria-hidden="true" />
+              <span>Start Scan</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={onOpenConfigure}
+            className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
+            <span>Target</span>
+          </button>
+
+          {!isRunning && !isMaxPower && (
+            <button
+              type="button"
+              onClick={onMaxPower}
+              className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2 text-xs font-semibold text-amber-900 transition-colors hover:bg-amber-100 sm:w-auto whitespace-nowrap dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
+            >
+              <Zap className="h-4 w-4" aria-hidden="true" />
+              <span>Max Speed ({maxCores} Cores · Ultra)</span>
+            </button>
+          )}
+        </div>
       </section>
 
-      {/* Live Worker Positions & Random Search Locations Panel */}
-      {hasActiveOrFinishedTrace && (
+      {/* Compact Target & Hardware Summary */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <section
-          aria-labelledby="worker-locations-heading"
-          data-testid="live-locations-panel"
-          className="space-y-5 rounded-xl border border-slate-200 bg-white p-5 md:p-6 dark:border-slate-800 dark:bg-slate-900"
+          aria-labelledby="configured-target-heading"
+          className="rounded-2xl border border-slate-200 bg-white p-4 md:p-5 dark:border-slate-800 dark:bg-slate-900"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Activity className="h-4 w-4 text-amber-600 dark:text-amber-400" aria-hidden="true" />
-              <h2
-                id="worker-locations-heading"
-                className="text-base font-semibold text-slate-900 dark:text-slate-100"
-              >
-                {isZeroOverlapSession
-                  ? 'Live Zero-Overlap Block Cursors'
-                  : isRandomLike
-                    ? 'Live Random Search Locations'
-                    : 'Live Worker Range Cursors'}
-              </h2>
-            </div>
-            <span className="text-xs text-slate-500 dark:text-slate-400">
-              {session.workerLocations.length} active worker thread{session.workerLocations.length === 1 ? '' : 's'}
-            </span>
-          </div>
-
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            {session.workerLocations.map((loc) => {
-              const pct = (loc.positionRatio * 100).toFixed(2);
-              return (
-                <div
-                  key={loc.workerIndex}
-                  className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/70"
-                >
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="font-semibold text-slate-900 dark:text-slate-100">
-                      Worker #{loc.workerIndex + 1}
-                    </span>
-                    <span className="font-mono text-slate-600 tabular-nums dark:text-slate-400">
-                      {pct}% · {loc.keysChecked.toLocaleString()} keys
-                    </span>
-                  </div>
-
-                  {/* Position Track */}
-                  <div className="relative h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
-                    {!isRandomLike && (
-                      <div
-                        className="absolute top-0 bottom-0 bg-amber-600/35 dark:bg-amber-500/30"
-                        style={{
-                          left: `${loc.sliceStartRatio * 100}%`,
-                          width: `${Math.max(1, (loc.sliceEndRatio - loc.sliceStartRatio) * 100)}%`,
-                        }}
-                      />
-                    )}
-                    <div
-                      className="absolute top-0 bottom-0 w-2 -translate-x-1/2 rounded-full bg-amber-600 transition-[left] duration-150 ease-out dark:bg-amber-400"
-                      style={{ left: `${Math.max(1, Math.min(99, loc.positionRatio * 100))}%` }}
-                    />
-                  </div>
-
-                  <div className="truncate font-mono text-[11px] text-slate-700 dark:text-slate-300">
-                    0x{loc.currentHex}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          {isRandomLike && session.recentRandomJumps.length > 0 && (
-            <div className="border-t border-slate-200 pt-4 dark:border-slate-800">
-              <h3 className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                {isZeroOverlapSession ? 'Recent Permuted Block Anchors' : 'Recent Random Jump Anchors'}
-              </h3>
-              <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
-                {session.recentRandomJumps.map((jump) => (
-                  <div
-                    key={jump.id}
-                    className="flex items-center justify-between gap-2 rounded-md border border-slate-200 bg-white px-3 py-2 text-[11px] dark:border-slate-800 dark:bg-slate-950"
-                  >
-                    <div className="min-w-0">
-                      <span className="font-semibold text-slate-800 dark:text-slate-200">
-                        W{jump.workerIndex + 1}
-                      </span>{' '}
-                      <span className="font-mono text-slate-600 dark:text-slate-400">
-                        0x{formatCompactHex(jump.anchorHex)}
-                      </span>
-                    </div>
-                    <span className="shrink-0 font-mono font-semibold text-amber-700 tabular-nums dark:text-amber-400">
-                      {(jump.positionRatio * 100).toFixed(1)}%
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-        </section>
-      )}
-
-      {/* Transient Match Found Section */}
-      {session.matchResult && (
-        <section
-          aria-labelledby="match-found-heading"
-          data-testid="session-match-card"
-          className="rounded-xl border border-emerald-300 bg-emerald-50/70 p-6 dark:border-emerald-800 dark:bg-emerald-950/30"
-        >
-          <div className="flex flex-wrap items-start justify-between gap-4">
-            <div>
-              <h2
-                id="match-found-heading"
-                className="text-base font-semibold text-emerald-950 dark:text-emerald-200"
-              >
-                Verification Match Found (Session Memory Only)
-              </h2>
-              <p className="mt-1 text-xs text-emerald-800 dark:text-emerald-300">
-                Key material is held strictly in transient browser memory and is never written to storage or history logs.
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => handleCopyWif(session.matchResult!.wifCompressed)}
-                className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700 whitespace-nowrap shrink-0 dark:bg-emerald-600 dark:hover:bg-emerald-500"
-              >
-                {copiedWif ? (
-                  <>
-                    <Check className="h-4 w-4" aria-hidden="true" />
-                    <span>Copied WIF</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-4 w-4" aria-hidden="true" />
-                    <span>Copy WIF</span>
-                  </>
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={onClearMatch}
-                className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-emerald-300 bg-white px-4 py-2 text-xs font-semibold text-emerald-900 transition-colors hover:bg-emerald-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700 whitespace-nowrap shrink-0 dark:border-emerald-700 dark:bg-slate-900 dark:text-emerald-200 dark:hover:bg-slate-800"
-              >
-                <Trash2 className="h-4 w-4" aria-hidden="true" />
-                <span>Clear Result</span>
-              </button>
-            </div>
-          </div>
-
-          <dl className="mt-4 space-y-2 border-t border-emerald-200 pt-4 text-xs dark:border-emerald-800/70">
-            <div className="flex flex-col gap-1 sm:flex-row sm:gap-4">
-              <dt className="w-32 shrink-0 font-medium text-emerald-900 dark:text-emerald-300">Address</dt>
-              <dd className="break-all font-mono text-emerald-950 select-all dark:text-emerald-100">
-                {session.matchResult.address}
+          <h2
+            id="configured-target-heading"
+            className="text-sm font-semibold text-slate-900 dark:text-slate-100"
+          >
+            Active Target
+          </h2>
+          <dl className="mt-3 space-y-2 text-xs">
+            <div className="flex items-baseline justify-between gap-3">
+              <dt className="shrink-0 text-slate-500 dark:text-slate-400">Address</dt>
+              <dd className="truncate font-mono text-slate-900 dark:text-slate-100">
+                {form.address || 'Not set'}
               </dd>
             </div>
-            <div className="flex flex-col gap-1 sm:flex-row sm:gap-4">
-              <dt className="w-32 shrink-0 font-medium text-emerald-900 dark:text-emerald-300">Private Key (Hex)</dt>
-              <dd className="break-all font-mono text-emerald-950 select-all dark:text-emerald-100">
-                {session.matchResult.privateKeyHex}
+            <div className="flex items-baseline justify-between gap-3">
+              <dt className="shrink-0 text-slate-500 dark:text-slate-400">Hex Range</dt>
+              <dd className="truncate font-mono text-slate-800 dark:text-slate-200">
+                {form.startHex && form.endHex
+                  ? `${formatCompactHex(form.startHex)} .. ${formatCompactHex(form.endHex)}`
+                  : '—'}
               </dd>
             </div>
-            <div className="flex flex-col gap-1 sm:flex-row sm:gap-4">
-              <dt className="w-32 shrink-0 font-medium text-emerald-900 dark:text-emerald-300">WIF (Compressed)</dt>
-              <dd className="break-all font-mono text-emerald-950 select-all dark:text-emerald-100">
-                {session.matchResult.wifCompressed}
+            <div className="flex items-baseline justify-between gap-3">
+              <dt className="shrink-0 text-slate-500 dark:text-slate-400">Engine</dt>
+              <dd className="truncate font-medium text-slate-700 dark:text-slate-300">
+                {form.strategy === 'ZERO_OVERLAP'
+                  ? 'Zero-Overlap'
+                  : form.strategy === 'RANDOM'
+                    ? 'Random'
+                    : 'Linear'}{' '}
+                · {form.mode === 'NORMAL' ? 'Normal' : form.mode === 'TURBO' ? 'Turbo' : 'Ultra'} ·{' '}
+                {form.workerCount}/{maxCores} threads
+                {form.useWebGpu && session.telemetry.webGpuSupported ? ' + WebGPU' : ''}
               </dd>
             </div>
           </dl>
         </section>
-      )}
-
-      {/* Target & Telemetry 2-Column Split */}
-      <div className="grid grid-cols-1 items-stretch gap-6 lg:grid-cols-2">
-        <section
-          aria-labelledby="configured-target-heading"
-          className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900"
-        >
-          <div>
-            <h2
-              id="configured-target-heading"
-              className="text-base font-semibold text-slate-900 dark:text-slate-100"
-            >
-              Configured Target
-            </h2>
-            <dl className="mt-4 space-y-3 text-sm">
-              <div>
-                <dt className="text-xs text-slate-500 dark:text-slate-400">Operation Label</dt>
-                <dd className="mt-0.5 font-medium text-slate-900 dark:text-slate-100">
-                  {form.label || 'Custom Verification'}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-xs text-slate-500 dark:text-slate-400">Target P2PKH Address</dt>
-                <dd className="mt-0.5 break-all font-mono text-xs text-slate-800 dark:text-slate-200">
-                  {form.address || 'Not selected — choose from Library or Verify'}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-xs text-slate-500 dark:text-slate-400">Key Range (Hex)</dt>
-                <dd className="mt-0.5 break-all font-mono text-xs text-slate-800 dark:text-slate-200">
-                  {form.startHex && form.endHex ? `${form.startHex} .. ${form.endHex}` : '—'}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-xs text-slate-500 dark:text-slate-400">Execution Profile</dt>
-                <dd className="mt-0.5 text-xs text-slate-700 dark:text-slate-300">
-                  {form.strategy === 'ZERO_OVERLAP'
-                    ? 'Zero-Overlap'
-                    : form.strategy === 'RANDOM'
-                      ? 'Random'
-                      : 'Linear'}{' '}
-                  · {form.mode === 'NORMAL' ? 'Normal' : form.mode === 'TURBO' ? 'Turbo' : 'Ultra'} ·{' '}
-                  {form.workerCount} Web Worker{form.workerCount === 1 ? '' : 's'}
-                  {form.useWebGpu && session.telemetry.webGpuSupported ? ' + WebGPU' : ''}
-                </dd>
-              </div>
-            </dl>
-          </div>
-
-          <div className="mt-6 flex flex-wrap items-center gap-3 border-t border-slate-200 pt-4 dark:border-slate-800">
-            {isRunning ? (
-              <button
-                type="button"
-                onClick={onStopScan}
-                className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-2 rounded-lg bg-red-600 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-red-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600 whitespace-nowrap"
-              >
-                <Square className="h-4 w-4" aria-hidden="true" />
-                <span>Stop Verification</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={onStartScan}
-                disabled={!form.validation.isValid}
-                className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-2 rounded-lg bg-amber-700 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-amber-800 disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700 whitespace-nowrap dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400"
-              >
-                <Play className="h-4 w-4" aria-hidden="true" />
-                <span>Start Verification</span>
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={onOpenConfigure}
-              className="inline-flex min-h-[40px] items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-500 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-            >
-              <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
-              <span>Configure</span>
-            </button>
-          </div>
-        </section>
 
         <section
           aria-labelledby="telemetry-heading"
-          className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900"
+          className="rounded-2xl border border-slate-200 bg-white p-4 md:p-5 dark:border-slate-800 dark:bg-slate-900"
         >
-          <div>
+          <div className="flex items-center justify-between gap-2">
             <h2
               id="telemetry-heading"
-              className="text-base font-semibold text-slate-900 dark:text-slate-100"
+              className="text-sm font-semibold text-slate-900 dark:text-slate-100"
             >
-              Worker & Hardware Telemetry
+              Device Compute
             </h2>
-            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Live browser compute capacity detected locally without external telemetry.
-            </p>
-
-            <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <div className="flex items-start gap-3">
-                <Cpu className="mt-0.5 h-5 w-5 text-slate-500 dark:text-slate-400" aria-hidden="true" />
-                <div>
-                  <span className="block text-xs text-slate-500 dark:text-slate-400">Logical CPU Cores</span>
-                  <span className="mt-0.5 block font-mono text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    {session.telemetry.cpuCores} available threads
-                  </span>
-                </div>
-              </div>
-
-              <div className="flex items-start gap-3">
-                <HardDrive className="mt-0.5 h-5 w-5 text-slate-500 dark:text-slate-400" aria-hidden="true" />
-                <div>
-                  <span className="block text-xs text-slate-500 dark:text-slate-400">Power, Memory &amp; GPU</span>
-                  <span className="mt-0.5 block font-mono text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    {session.telemetry.batteryPercent !== null
-                      ? `${session.telemetry.batteryPercent}%${session.telemetry.isCharging ? ' · Charging' : ''}`
-                      : session.telemetry.deviceMemoryGb !== null
-                        ? `${session.telemetry.deviceMemoryGb} GB RAM`
-                        : 'Browser Managed'}
-                    {session.telemetry.webGpuSupported
-                      ? ` · WebGPU (${session.telemetry.webGpuAdapter || 'Ready'})`
-                      : ''}
-                  </span>
-                </div>
-              </div>
-            </div>
+            <span className="inline-flex items-center gap-1.5 font-mono text-xs text-slate-600 dark:text-slate-400">
+              <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{session.telemetry.cpuCores} CPU threads</span>
+            </span>
           </div>
-
-          <div className="mt-6 border-t border-slate-200 pt-4 text-xs text-slate-600 dark:border-slate-800 dark:text-slate-400">
-            Engine uses <span className="font-mono">Montgomery Batch Affine</span> secp256k1 stepping (1 modular inverse per 1024 keys), <span className="font-mono">Feistel Zero-Overlap</span> permutation, and zero-allocation <span className="font-mono">RIPEMD160(SHA256(pub))</span> comparison ({strategyDisplayName}).
-          </div>
+          <p className="mt-2 text-xs text-slate-600 dark:text-slate-400">
+            2048-key Montgomery Batch Affine · Background WakeLock + status notification active during Android scans.
+            {session.telemetry.batteryPercent !== null
+              ? ` Battery ${session.telemetry.batteryPercent}%${session.telemetry.isCharging ? ' (Charging)' : ''}.`
+              : ''}
+            {session.telemetry.webGpuSupported
+              ? ` WebGPU ready (${session.telemetry.webGpuAdapter || 'GPU'}).`
+              : ''}
+          </p>
         </section>
       </div>
+
+      {/* Collapsible Live Worker Threads (clean on mobile) */}
+      {hasActiveOrFinishedTrace && (
+        <section
+          aria-labelledby="worker-locations-heading"
+          data-testid="live-locations-panel"
+          className="rounded-2xl border border-slate-200 bg-white p-4 md:p-5 dark:border-slate-800 dark:bg-slate-900"
+        >
+          <button
+            type="button"
+            onClick={() => setShowWorkers((v) => !v)}
+            aria-expanded={showWorkers}
+            className="flex min-h-[44px] w-full items-center justify-between gap-2 text-left"
+          >
+            <div className="flex items-center gap-2">
+              <Activity className="h-4 w-4 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+              <h2
+                id="worker-locations-heading"
+                className="text-sm font-semibold text-slate-900 dark:text-slate-100"
+              >
+                Worker Threads ({session.workerLocations.length})
+              </h2>
+            </div>
+            <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 dark:text-slate-400">
+              <span>{showWorkers ? 'Hide' : 'Details'}</span>
+              {showWorkers ? (
+                <ChevronUp className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="h-4 w-4" aria-hidden="true" />
+              )}
+            </span>
+          </button>
+
+          {showWorkers && (
+            <div className="mt-3 grid grid-cols-1 gap-2.5 border-t border-slate-200 pt-3 sm:grid-cols-2 dark:border-slate-800">
+              {session.workerLocations.map((loc) => {
+                const pct = (loc.positionRatio * 100).toFixed(2);
+                return (
+                  <div
+                    key={loc.workerIndex}
+                    className="space-y-1.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/70"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold text-slate-900 dark:text-slate-100">
+                        Thread #{loc.workerIndex + 1}
+                      </span>
+                      <span className="font-mono text-slate-600 tabular-nums dark:text-slate-400">
+                        {pct}% · {loc.keysChecked.toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                      <div
+                        className="absolute top-0 bottom-0 w-2 -translate-x-1/2 rounded-full bg-amber-600 dark:bg-amber-400"
+                        style={{ left: `${Math.max(1, Math.min(99, loc.positionRatio * 100))}%` }}
+                      />
+                    </div>
+                    <div className="truncate font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                      0x{loc.currentHex}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
     </div>
   );
 }

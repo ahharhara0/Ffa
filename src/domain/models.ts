@@ -127,13 +127,29 @@ export type ScanStatus =
   | 'ERROR';
 
 /**
- * Match details live strictly in transient React state for the active session.
- * Never persisted to localStorage, IndexedDB, or console logs.
+ * Match details for the active verification session and durable vault.
  */
 export interface SessionMatchResult {
   address: string;
   privateKeyHex: string;
   wifCompressed: string;
+}
+
+/**
+ * Power-off-safe persisted record for every discovered private key match.
+ * Stored across localStorage, IndexedDB, and Android native synchronous storage.
+ */
+export interface FoundKeyRecord {
+  id: string;
+  foundAtMillis: number;
+  label: string;
+  address: string;
+  privateKeyHex: string;
+  wifCompressed: string;
+  startHex: string;
+  endHex: string;
+  strategyName?: string;
+  keysChecked?: number;
 }
 
 export interface DeviceTelemetry {
@@ -203,6 +219,8 @@ export interface ScanHistoryEntry {
   outcome: ScanStatus;
   source: PuzzleSource;
   note: string;
+  foundPrivateKeyHex?: string;
+  foundWifCompressed?: string;
 }
 
 export type AppRoute = 'dashboard' | 'configure' | 'library' | 'splitter' | 'history' | 'settings';
