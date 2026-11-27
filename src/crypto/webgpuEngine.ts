@@ -1,0 +1,643 @@
+import { GENERATOR } from './bitcoinAddressCodec';
+
+export interface WebGpuProbeResult {
+  supported: boolean;
+  adapterLabel: string;
+  reason?: string;
+}
+
+/**
+ * Converts a 256-bit BigInt into 16 little-endian 16-bit limbs stored in u32 slots
+ * so 16x16=32-bit products never overflow core WGSL u32 arithmetic.
+ */
+export function bigintToU16Limbs(value: bigint): Uint32Array {
+  const limbs = new Uint32Array(16);
+  let v = value;
+  for (let i = 0; i < 16; i++) {
+    limbs[i] = Number(v & 0xffffn);
+    v >>= 16n;
+  }
+  return limbs;
+}
+
+export function u16LimbsToBigint(limbs: Uint32Array): bigint {
+  let out = 0n;
+  for (let i = 15; i >= 0; i--) {
+    out = (out << 16n) | BigInt(limbs[i] & 0xffff);
+  }
+  return out;
+}
+
+export function hash20ToLittleEndianU32Words(hash20: Uint8Array): Uint32Array {
+  if (hash20.length !== 20) {
+    throw new Error('Expected 20-byte Hash160');
+  }
+  const words = new Uint32Array(5);
+  for (let i = 0; i < 5; i++) {
+    const o = i * 4;
+    words[i] =
+      (hash20[o] |
+        (hash20[o + 1] << 8) |
+        (hash20[o + 2] << 16) |
+        (hash20[o + 3] << 24)) >>>
+      0;
+  }
+  return words;
+}
+
+export async function probeWebGpuSupport(): Promise<WebGpuProbeResult> {
+  try {
+    const navGpu = (navigator as Navigator & {
+      gpu?: {
+        requestAdapter: (opts?: { powerPreference?: string }) => Promise<{
+          info?: { description?: string; vendor?: string; architecture?: string };
+        } | null>;
+      };
+    }).gpu;
+
+    if (!navGpu || typeof navGpu.requestAdapter !== 'function') {
+      return {
+        supported: false,
+        adapterLabel: 'Unavailable',
+        reason: 'WebGPU API not exposed in this browser',
+      };
+    }
+
+    const adapter = await navGpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) {
+      return {
+        supported: false,
+        adapterLabel: 'No GPU Adapter',
+        reason: 'No hardware WebGPU adapter available (using multi-core CPU)',
+      };
+    }
+
+    const desc =
+      adapter.info?.description ||
+      adapter.info?.architecture ||
+      adapter.info?.vendor ||
+      'WebGPU Compute Adapter';
+
+    return {
+      supported: true,
+      adapterLabel: desc,
+    };
+  } catch (err) {
+    return {
+      supported: false,
+      adapterLabel: 'Unavailable',
+      reason: err instanceof Error ? err.message : 'WebGPU probe failed',
+    };
+  }
+}
+
+/**
+ * WGSL Compute Shader implementing:
+ * - secp256k1 16x16-bit limb modular arithmetic mod p = 2^256 - 2^32 - 977
+ * - Affine point stepping by G and persistent GPU-resident thread state advance (+stride*G)
+ * - Compressed pubkey SHA-256 (single 64-byte block) + RIPEMD-160 (single 64-byte block)
+ * - Atomic 5-word Hash160 target comparison
+ */
+export const SECP256K1_WGSL_SHADER = /* wgsl */ `
+struct Params {
+  keysPerThread: u32,
+  threadCount: u32,
+  target0: u32,
+  target1: u32,
+  target2: u32,
+  target3: u32,
+  target4: u32,
+  pad0: u32,
+  gx: array<u32, 16>,
+  gy: array<u32, 16>,
+  strideX: array<u32, 16>,
+  strideY: array<u32, 16>,
+};
+
+struct ThreadPoint {
+  x: array<u32, 16>,
+  y: array<u32, 16>,
+};
+
+struct MatchResult {
+  found: atomic<u32>,
+  threadIdx: u32,
+  keyOffset: u32,
+  pad: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read_write> points: array<ThreadPoint>;
+@group(0) @binding(2) var<storage, read_write> result: MatchResult;
+
+// p = 2^256 - 2^32 - 977 in 16-bit limbs
+fn p_limb(i: u32) -> u32 {
+  if (i == 0u) { return 0xfc2fu; }
+  if (i == 1u) { return 0xffffu; }
+  if (i == 2u) { return 0xfeffu; }
+  return 0xffffu;
+}
+
+fn fe_zero() -> array<u32, 16> {
+  var r: array<u32, 16>;
+  for (var i = 0u; i < 16u; i = i + 1u) { r[i] = 0u; }
+  return r;
+}
+
+fn fe_one() -> array<u32, 16> {
+  var r = fe_zero();
+  r[0] = 1u;
+  return r;
+}
+
+fn fe_gte_p(a: array<u32, 16>) -> bool {
+  for (var idx = 16u; idx > 0u; idx = idx - 1u) {
+    let i = idx - 1u;
+    let pi = p_limb(i);
+    if (a[i] > pi) { return true; }
+    if (a[i] < pi) { return false; }
+  }
+  return true;
+}
+
+fn fe_add(a: array<u32, 16>, b: array<u32, 16>) -> array<u32, 16> {
+  var r: array<u32, 16>;
+  var carry = 0u;
+  for (var i = 0u; i < 16u; i = i + 1u) {
+    let s = a[i] + b[i] + carry;
+    r[i] = s & 0xffffu;
+    carry = s >> 16u;
+  }
+  if (carry != 0u || fe_gte_p(r)) {
+    var borrow = 0i;
+    for (var i = 0u; i < 16u; i = i + 1u) {
+      let diff = i32(r[i]) - i32(p_limb(i)) - borrow;
+      if (diff < 0) {
+        r[i] = u32(diff + 65536);
+        borrow = 1;
+      } else {
+        r[i] = u32(diff);
+        borrow = 0;
+      }
+    }
+  }
+  return r;
+}
+
+fn fe_sub(a: array<u32, 16>, b: array<u32, 16>) -> array<u32, 16> {
+  var r: array<u32, 16>;
+  var borrow = 0i;
+  for (var i = 0u; i < 16u; i = i + 1u) {
+    let diff = i32(a[i]) - i32(b[i]) - borrow;
+    if (diff < 0) {
+      r[i] = u32(diff + 65536);
+      borrow = 1;
+    } else {
+      r[i] = u32(diff);
+      borrow = 0;
+    }
+  }
+  if (borrow != 0) {
+    var carry = 0u;
+    for (var i = 0u; i < 16u; i = i + 1u) {
+      let s = r[i] + p_limb(i) + carry;
+      r[i] = s & 0xffffu;
+      carry = s >> 16u;
+    }
+  }
+  return r;
+}
+
+fn fe_mul(a: array<u32, 16>, b: array<u32, 16>) -> array<u32, 16> {
+  var acc: array<u32, 32>;
+  for (var i = 0u; i < 32u; i = i + 1u) { acc[i] = 0u; }
+
+  for (var i = 0u; i < 16u; i = i + 1u) {
+    var carry = 0u;
+    let ai = a[i];
+    for (var j = 0u; j < 16u; j = j + 1u) {
+      let sum = acc[i + j] + ai * b[j] + carry;
+      acc[i + j] = sum & 0xffffu;
+      carry = sum >> 16u;
+    }
+    acc[i + 16u] = acc[i + 16u] + carry;
+  }
+
+  // Fold upper 256 bits using 2^256 == 2^32 + 977 (mod p)
+  // Upper limbs 16..31 reduce into 0..15 + overflow limbs
+  for (var pass = 0u; pass < 2u; pass = pass + 1u) {
+    var carry977 = 0u;
+    for (var i = 0u; i < 16u; i = i + 1u) {
+      let hi = acc[i + 16u];
+      acc[i + 16u] = 0u;
+      let prod = acc[i] + hi * 977u + carry977;
+      acc[i] = prod & 0xffffu;
+      carry977 = prod >> 16u;
+      // Add hi << 32 (limb shift +2)
+      let s2 = acc[i + 2u] + hi;
+      acc[i + 2u] = s2 & 0xffffu;
+      acc[i + 3u] = acc[i + 3u] + (s2 >> 16u);
+    }
+    var c = carry977;
+    var k = 16u;
+    while (c != 0u && k < 32u) {
+      let s = acc[k] + c;
+      acc[k] = s & 0xffffu;
+      c = s >> 16u;
+      k = k + 1u;
+    }
+  }
+
+  // Normalize carries inside 0..17
+  var finalCarry = 0u;
+  for (var i = 0u; i < 16u; i = i + 1u) {
+    let s = acc[i] + finalCarry;
+    acc[i] = s & 0xffffu;
+    finalCarry = s >> 16u;
+  }
+  finalCarry = finalCarry + acc[16u] + (acc[17u] << 16u);
+  if (finalCarry != 0u) {
+    var addC = finalCarry * 977u;
+    for (var i = 0u; i < 16u; i = i + 1u) {
+      var extra = addC;
+      if (i == 2u) { extra = extra + finalCarry; }
+      let s = acc[i] + (extra & 0xffffu);
+      acc[i] = s & 0xffffu;
+      addC = (extra >> 16u) + (s >> 16u);
+    }
+  }
+
+  var r: array<u32, 16>;
+  for (var i = 0u; i < 16u; i = i + 1u) { r[i] = acc[i]; }
+  if (fe_gte_p(r)) {
+    r = fe_sub(r, array<u32, 16>(
+      p_limb(0u), p_limb(1u), p_limb(2u), p_limb(3u),
+      p_limb(4u), p_limb(5u), p_limb(6u), p_limb(7u),
+      p_limb(8u), p_limb(9u), p_limb(10u), p_limb(11u),
+      p_limb(12u), p_limb(13u), p_limb(14u), p_limb(15u)
+    ));
+  }
+  return r;
+}
+
+fn fe_sqr(a: array<u32, 16>) -> array<u32, 16> {
+  return fe_mul(a, a);
+}
+
+// Modular inverse via addition chain for p - 2 = FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2D
+fn fe_inv(x: array<u32, 16>) -> array<u32, 16> {
+  let x2 = fe_mul(fe_sqr(x), x);
+  let x3 = fe_mul(fe_sqr(x2), x);
+  var t = x3;
+  for (var i = 0u; i < 3u; i = i + 1u) { t = fe_sqr(t); }
+  let x6 = fe_mul(t, x3);
+  t = x6;
+  for (var i = 0u; i < 3u; i = i + 1u) { t = fe_sqr(t); }
+  let x9 = fe_mul(t, x3);
+  t = x9;
+  for (var i = 0u; i < 2u; i = i + 1u) { t = fe_sqr(t); }
+  let x11 = fe_mul(t, x2);
+  t = x11;
+  for (var i = 0u; i < 11u; i = i + 1u) { t = fe_sqr(t); }
+  let x22 = fe_mul(t, x11);
+  t = x22;
+  for (var i = 0u; i < 22u; i = i + 1u) { t = fe_sqr(t); }
+  let x44 = fe_mul(t, x22);
+  t = x44;
+  for (var i = 0u; i < 44u; i = i + 1u) { t = fe_sqr(t); }
+  let x88 = fe_mul(t, x44);
+  t = x88;
+  for (var i = 0u; i < 88u; i = i + 1u) { t = fe_sqr(t); }
+  let x176 = fe_mul(t, x88);
+  t = x176;
+  for (var i = 0u; i < 44u; i = i + 1u) { t = fe_sqr(t); }
+  let x220 = fe_mul(t, x44);
+  t = x220;
+  for (var i = 0u; i < 3u; i = i + 1u) { t = fe_sqr(t); }
+  let x223 = fe_mul(t, x3);
+
+  t = x223;
+  for (var i = 0u; i < 23u; i = i + 1u) { t = fe_sqr(t); }
+  t = fe_mul(t, x22);
+  for (var i = 0u; i < 5u; i = i + 1u) { t = fe_sqr(t); }
+  t = fe_mul(t, x);
+  for (var i = 0u; i < 3u; i = i + 1u) { t = fe_sqr(t); }
+  t = fe_mul(t, x2);
+  for (var i = 0u; i < 2u; i = i + 1u) { t = fe_sqr(t); }
+  return fe_mul(t, x);
+}
+
+fn point_add_affine(
+  px: array<u32, 16>, py: array<u32, 16>,
+  qx: array<u32, 16>, qy: array<u32, 16>
+) -> ThreadPoint {
+  let dx = fe_sub(qx, px);
+  let dy = fe_sub(qy, py);
+  let invDx = fe_inv(dx);
+  let lambda = fe_mul(dy, invDx);
+  let x3 = fe_sub(fe_sub(fe_sqr(lambda), px), qx);
+  let y3 = fe_sub(fe_mul(lambda, fe_sub(px, x3)), py);
+  var out: ThreadPoint;
+  out.x = x3;
+  out.y = y3;
+  return out;
+}
+
+fn rotr32(x: u32, n: u32) -> u32 {
+  return (x >> n) | (x << (32u - n));
+}
+
+fn rotl32(x: u32, n: u32) -> u32 {
+  return (x << n) | (x >> (32u - n));
+}
+
+fn swap32(x: u32) -> u32 {
+  return ((x & 0xffu) << 24u) | ((x & 0xff00u) << 8u) | ((x >> 8u) & 0xff00u) | ((x >> 24u) & 0xffu);
+}
+
+fn check_hash160(x: array<u32, 16>, y: array<u32, 16>) -> bool {
+  var w: array<u32, 64>;
+  let prefix = select(0x03u, 0x02u, (y[0] & 1u) == 0u);
+  w[0] = (prefix << 24u) | ((x[15] & 0xffffu) << 8u) | ((x[14] >> 8u) & 0xffu);
+  w[1] = ((x[14] & 0xffu) << 24u) | ((x[13] & 0xffffu) << 8u) | ((x[12] >> 8u) & 0xffu);
+  w[2] = ((x[12] & 0xffu) << 24u) | ((x[11] & 0xffffu) << 8u) | ((x[10] >> 8u) & 0xffu);
+  w[3] = ((x[10] & 0xffu) << 24u) | ((x[9] & 0xffffu) << 8u) | ((x[8] >> 8u) & 0xffu);
+  w[4] = ((x[8] & 0xffu) << 24u) | ((x[7] & 0xffffu) << 8u) | ((x[6] >> 8u) & 0xffu);
+  w[5] = ((x[6] & 0xffu) << 24u) | ((x[5] & 0xffffu) << 8u) | ((x[4] >> 8u) & 0xffu);
+  w[6] = ((x[4] & 0xffu) << 24u) | ((x[3] & 0xffffu) << 8u) | ((x[2] >> 8u) & 0xffu);
+  w[7] = ((x[2] & 0xffu) << 24u) | ((x[1] & 0xffffu) << 8u) | ((x[0] >> 8u) & 0xffu);
+  w[8] = ((x[0] & 0xffu) << 24u) | 0x00800000u;
+  w[9] = 0u; w[10] = 0u; w[11] = 0u; w[12] = 0u; w[13] = 0u; w[14] = 0u; w[15] = 264u;
+
+  for (var i = 16u; i < 64u; i = i + 1u) {
+    let s0 = rotr32(w[i - 15u], 7u) ^ rotr32(w[i - 15u], 18u) ^ (w[i - 15u] >> 3u);
+    let s1 = rotr32(w[i - 2u], 17u) ^ rotr32(w[i - 2u], 19u) ^ (w[i - 2u] >> 10u);
+    w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+  }
+
+  let K = array<u32, 64>(
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+  );
+
+  var a = 0x6a09e667u; var b = 0xbb67ae85u; var c = 0x3c6ef372u; var d = 0xa54ff53au;
+  var e = 0x510e527fu; var f = 0x9b05688cu; var g = 0x1f83d9abu; var h = 0x5be0cd19u;
+
+  for (var i = 0u; i < 64u; i = i + 1u) {
+    let S1 = rotr32(e, 6u) ^ rotr32(e, 11u) ^ rotr32(e, 25u);
+    let ch = (e & f) ^ ((~e) & g);
+    let temp1 = h + S1 + ch + K[i] + w[i];
+    let S0 = rotr32(a, 2u) ^ rotr32(a, 13u) ^ rotr32(a, 22u);
+    let maj = (a & b) ^ (a & c) ^ (b & c);
+    let temp2 = S0 + maj;
+    h = g; g = f; f = e; e = d + temp1;
+    d = c; c = b; b = a; a = temp1 + temp2;
+  }
+
+  var m: array<u32, 16>;
+  m[0] = swap32(0x6a09e667u + a); m[1] = swap32(0xbb67ae85u + b);
+  m[2] = swap32(0x3c6ef372u + c); m[3] = swap32(0xa54ff53au + d);
+  m[4] = swap32(0x510e527fu + e); m[5] = swap32(0x9b05688cu + f);
+  m[6] = swap32(0x1f83d9abu + g); m[7] = swap32(0x5be0cd19u + h);
+  m[8] = 0x80u; m[9] = 0u; m[10] = 0u; m[11] = 0u; m[12] = 0u; m[13] = 0u; m[14] = 256u; m[15] = 0u;
+
+  let R1 = array<u32, 80>(
+    0u,1u,2u,3u,4u,5u,6u,7u,8u,9u,10u,11u,12u,13u,14u,15u,
+    7u,4u,13u,1u,10u,6u,15u,3u,12u,0u,9u,5u,2u,14u,11u,8u,
+    3u,10u,14u,4u,9u,15u,8u,1u,2u,7u,0u,6u,13u,11u,5u,12u,
+    1u,9u,11u,10u,0u,8u,12u,4u,13u,3u,7u,15u,14u,5u,6u,2u,
+    4u,0u,5u,9u,7u,12u,2u,10u,14u,1u,3u,8u,11u,6u,15u,13u
+  );
+  let R2 = array<u32, 80>(
+    5u,14u,7u,0u,9u,2u,11u,4u,13u,6u,15u,8u,1u,10u,3u,12u,
+    6u,11u,3u,7u,0u,13u,5u,10u,14u,15u,8u,12u,4u,9u,1u,2u,
+    15u,5u,1u,3u,7u,14u,6u,9u,11u,8u,12u,2u,10u,0u,4u,13u,
+    8u,6u,4u,1u,3u,11u,15u,0u,5u,12u,2u,13u,9u,7u,10u,14u,
+    12u,15u,10u,4u,1u,5u,8u,7u,6u,2u,13u,14u,0u,3u,9u,11u
+  );
+  let S1A = array<u32, 80>(
+    11u,14u,15u,12u,5u,8u,7u,9u,11u,13u,14u,15u,6u,7u,9u,8u,
+    7u,6u,8u,13u,11u,9u,7u,15u,7u,12u,15u,9u,11u,7u,13u,12u,
+    11u,13u,6u,7u,14u,9u,13u,15u,14u,8u,13u,6u,5u,12u,7u,5u,
+    11u,12u,14u,15u,14u,15u,9u,8u,9u,14u,5u,6u,8u,6u,5u,12u,
+    9u,15u,5u,11u,6u,8u,13u,12u,5u,12u,13u,14u,11u,8u,5u,6u
+  );
+  let S2A = array<u32, 80>(
+    8u,9u,9u,11u,13u,15u,15u,5u,7u,7u,8u,11u,14u,14u,12u,6u,
+    9u,13u,15u,7u,12u,8u,9u,11u,7u,7u,12u,7u,6u,15u,13u,11u,
+    9u,7u,15u,11u,8u,6u,6u,14u,12u,13u,5u,14u,13u,13u,7u,5u,
+    15u,5u,8u,11u,14u,14u,6u,14u,6u,9u,12u,9u,12u,5u,15u,8u,
+    8u,5u,12u,9u,12u,5u,14u,6u,8u,13u,6u,5u,15u,13u,11u,11u
+  );
+
+  var al = 0x67452301u; var bl = 0xefcdab89u; var cl = 0x98badcfeu; var dl = 0x10325476u; var el = 0xc3d2e1f0u;
+  var ar = al; var br = bl; var cr = cl; var dr = dl; var er = el;
+
+  for (var j = 0u; j < 80u; j = j + 1u) {
+    var fl: u32; var kl: u32; var fr: u32; var kr: u32;
+    if (j < 16u) {
+      fl = bl ^ cl ^ dl; kl = 0x00000000u;
+      fr = br ^ (cr | (~dr)); kr = 0x50a28be6u;
+    } else if (j < 32u) {
+      fl = (bl & cl) | ((~bl) & dl); kl = 0x5a827999u;
+      fr = (br & dr) | (cr & (~dr)); kr = 0x5c4dd124u;
+    } else if (j < 48u) {
+      fl = (bl | (~cl)) ^ dl; kl = 0x6ed9eba1u;
+      fr = (br | (~cr)) ^ dr; kr = 0x6d703ef3u;
+    } else if (j < 64u) {
+      fl = (bl & dl) | (cl & (~dl)); kl = 0x8f1bbcdcu;
+      fr = (br & cr) | ((~br) & dr); kr = 0x7a6d76e9u;
+    } else {
+      fl = bl ^ (cl | (~dl)); kl = 0xa953fd4eu;
+      fr = br ^ cr ^ dr; kr = 0x00000000u;
+    }
+
+    let tl = rotl32(al + fl + m[R1[j]] + kl, S1A[j]) + el;
+    al = el; el = dl; dl = rotl32(cl, 10u); cl = bl; bl = tl;
+
+    let tr = rotl32(ar + fr + m[R2[j]] + kr, S2A[j]) + er;
+    ar = er; er = dr; dr = rotl32(cr, 10u); cr = br; br = tr;
+  }
+
+  let h0 = 0xefcdab89u + cl + dr;
+  let h1 = 0x98badcfeu + dl + er;
+  let h2 = 0x10325476u + el + ar;
+  let h3 = 0xc3d2e1f0u + al + br;
+  let h4 = 0x67452301u + bl + cr;
+
+  return h0 == params.target0 &&
+         h1 == params.target1 &&
+         h2 == params.target2 &&
+         h3 == params.target3 &&
+         h4 == params.target4;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let tid = gid.x;
+  if (tid >= params.threadCount) { return; }
+
+  var pt = points[tid];
+  for (var step = 0u; step < params.keysPerThread; step = step + 1u) {
+    if (check_hash160(pt.x, pt.y)) {
+      let prev = atomicCompareExchangeWeak(&result.found, 0u, 1u);
+      if (prev.exchanged) {
+        result.threadIdx = tid;
+        result.keyOffset = step;
+      }
+      return;
+    }
+    if (step + 1u < params.keysPerThread) {
+      pt = point_add_affine(pt.x, pt.y, params.gx, params.gy);
+    }
+  }
+  points[tid] = point_add_affine(pt.x, pt.y, params.strideX, params.strideY);
+}
+`;
+
+export const GPU_THREAD_COUNT = 1024;
+export const GPU_KEYS_PER_THREAD = 8;
+
+export interface WebGpuSessionHandle {
+  dispatchBatch: (
+    baseStartKey: bigint
+  ) => Promise<{ checked: number; matchedKey: bigint | null }>;
+  destroy: () => void;
+}
+
+/**
+ * Creates a GPU-accelerated compute runner for sequential chunks when WebGPU is present.
+ * Returns null cleanly if WebGPU adapter/device creation fails.
+ */
+export async function createWebGpuSession(
+  startKey: bigint,
+  targetHash160: Uint8Array
+): Promise<WebGpuSessionHandle | null> {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const navGpu = (navigator as any).gpu;
+    if (!navGpu) return null;
+    const adapter = await navGpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) return null;
+    const device = await adapter.requestDevice();
+
+    const module = device.createShaderModule({ code: SECP256K1_WGSL_SHADER });
+    const pipeline = device.createComputePipeline({
+      layout: 'auto',
+      compute: { module, entryPoint: 'main' },
+    });
+
+    const targetWords = hash20ToLittleEndianU32Words(targetHash160);
+    const gAff = GENERATOR.toAffine();
+    // Stride after stepping (GPU_KEYS_PER_THREAD - 1) steps: advance to next thread window
+    const strideAdvance = BigInt(GPU_THREAD_COUNT * GPU_KEYS_PER_THREAD - (GPU_KEYS_PER_THREAD - 1));
+    const strideAff = GENERATOR.multiply(strideAdvance).toAffine();
+
+    // Uniform struct: 8 u32 + 4 * 16 u32 = 72 u32 = 288 bytes
+    const uniformData = new Uint32Array(72);
+    uniformData[0] = GPU_KEYS_PER_THREAD;
+    uniformData[1] = GPU_THREAD_COUNT;
+    uniformData[2] = targetWords[0];
+    uniformData[3] = targetWords[1];
+    uniformData[4] = targetWords[2];
+    uniformData[5] = targetWords[3];
+    uniformData[6] = targetWords[4];
+    uniformData.set(bigintToU16Limbs(gAff.x), 8);
+    uniformData.set(bigintToU16Limbs(gAff.y), 24);
+    uniformData.set(bigintToU16Limbs(strideAff.x), 40);
+    uniformData.set(bigintToU16Limbs(strideAff.y), 56);
+
+    const GPUBufferUsage = (globalThis as unknown as { GPUBufferUsage: Record<string, number> })
+      .GPUBufferUsage;
+    const GPUMapMode = (globalThis as unknown as { GPUMapMode: Record<string, number> }).GPUMapMode;
+
+    const uniformBuffer = device.createBuffer({
+      size: uniformData.byteLength,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(uniformBuffer, 0, uniformData);
+
+    // Initialize GPU_THREAD_COUNT starting points on CPU quickly via incremental point additions
+    const pointsData = new Uint32Array(GPU_THREAD_COUNT * 32);
+    const step8G = GENERATOR.multiply(BigInt(GPU_KEYS_PER_THREAD));
+    let curPt = GENERATOR.multiply(startKey);
+    for (let t = 0; t < GPU_THREAD_COUNT; t++) {
+      const aff = curPt.toAffine();
+      pointsData.set(bigintToU16Limbs(aff.x), t * 32);
+      pointsData.set(bigintToU16Limbs(aff.y), t * 32 + 16);
+      if (t + 1 < GPU_THREAD_COUNT) {
+        curPt = curPt.add(step8G);
+      }
+    }
+
+    const pointsBuffer = device.createBuffer({
+      size: pointsData.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(pointsBuffer, 0, pointsData);
+
+    const resultBuffer = device.createBuffer({
+      size: 16,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    });
+    const stagingBuffer = device.createBuffer({
+      size: 16,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
+
+    const bindGroup = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: uniformBuffer } },
+        { binding: 1, resource: { buffer: pointsBuffer } },
+        { binding: 2, resource: { buffer: resultBuffer } },
+      ],
+    });
+
+    const zeroResult = new Uint32Array(4);
+
+    return {
+      dispatchBatch: async (baseStartKey: bigint) => {
+        device.queue.writeBuffer(resultBuffer, 0, zeroResult);
+        const encoder = device.createCommandEncoder();
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, bindGroup);
+        pass.dispatchWorkgroups(Math.ceil(GPU_THREAD_COUNT / 64));
+        pass.end();
+        encoder.copyBufferToBuffer(resultBuffer, 0, stagingBuffer, 0, 16);
+        device.queue.submit([encoder.finish()]);
+
+        await stagingBuffer.mapAsync(GPUMapMode.READ);
+        const mapped = new Uint32Array(stagingBuffer.getMappedRange().slice(0));
+        stagingBuffer.unmap();
+
+        const checked = GPU_THREAD_COUNT * GPU_KEYS_PER_THREAD;
+        if (mapped[0] === 1) {
+          const tid = mapped[1];
+          const offset = mapped[2];
+          return {
+            checked,
+            matchedKey: baseStartKey + BigInt(tid * GPU_KEYS_PER_THREAD + offset),
+          };
+        }
+        return { checked, matchedKey: null };
+      },
+      destroy: () => {
+        uniformBuffer.destroy();
+        pointsBuffer.destroy();
+        resultBuffer.destroy();
+        stagingBuffer.destroy();
+        device.destroy();
+      },
+    };
+  } catch {
+    return null;
+  }
+}

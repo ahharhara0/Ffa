@@ -1,0 +1,691 @@
+import { deriveCompressedWif } from '../crypto/bitcoinAddressCodec';
+import {
+  choosePermutationBlockSize,
+  computeTotalBlocks,
+  generatePermutationSeedHex,
+  getPermutedBlockBounds,
+} from '../crypto/feistelPermutation';
+import {
+  GPU_KEYS_PER_THREAD,
+  GPU_THREAD_COUNT,
+  createWebGpuSession,
+  probeWebGpuSupport,
+} from '../crypto/webgpuEngine';
+import { buildResumeSlices } from '../domain/checkpoint';
+import {
+  PERFORMANCE_PROFILES,
+  type DeviceTelemetry,
+  type KeyRangeSlice,
+  type RandomJumpSample,
+  type ScanCheckpoint,
+  type ScanHistoryEntry,
+  type ScanRequest,
+  type ScanSessionState,
+  type WorkerCheckpoint,
+  type WorkerLiveLocation,
+} from '../domain/models';
+import {
+  KEYSPACE_MAP_BUCKETS,
+  computeBigIntProgressFraction,
+  computeKeyspaceBucketRange,
+  computeNormalizedPosition,
+  formatExactProgressPercent,
+} from '../domain/progressMetrics';
+import { splitScanRange } from '../domain/splitRange';
+import type { WorkerOutgoingMessage } from '../workers/scanWorker';
+
+export async function readDeviceTelemetry(): Promise<DeviceTelemetry> {
+  const cpuCores = Math.max(1, navigator.hardwareConcurrency || 4);
+  const deviceMemoryGb =
+    typeof (navigator as Navigator & { deviceMemory?: number }).deviceMemory === 'number'
+      ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory!
+      : null;
+
+  let batteryPercent: number | null = null;
+  let isCharging = false;
+
+  try {
+    const navWithBattery = navigator as Navigator & {
+      getBattery?: () => Promise<{ level: number; charging: boolean }>;
+    };
+    if (typeof navWithBattery.getBattery === 'function') {
+      const battery = await navWithBattery.getBattery();
+      batteryPercent = Math.round(battery.level * 100);
+      isCharging = battery.charging;
+    }
+  } catch {
+    // Battery API unavailable or restricted
+  }
+
+  const gpuProbe = await probeWebGpuSupport();
+
+  return {
+    cpuCores,
+    batteryPercent,
+    isCharging,
+    deviceMemoryGb,
+    webGpuSupported: gpuProbe.supported,
+    webGpuAdapter: gpuProbe.adapterLabel,
+  };
+}
+
+export interface ScanCallbacks {
+  onStateChange: (updater: (prev: ScanSessionState) => ScanSessionState) => void;
+  onCompleteRecord: (entry: ScanHistoryEntry) => void;
+  onStoppedCheckpoint?: (checkpoint: ScanCheckpoint) => void;
+}
+
+export class ScanCoordinator {
+  private workers: Worker[] = [];
+  private monitorTimer: number | null = null;
+  private wakeLock: WakeLockSentinel | null = null;
+  private isStopping = false;
+  private active = false;
+  private snapshotBuilder: (() => ScanCheckpoint) | null = null;
+  private gpuAbortFlag = false;
+
+  getCheckpointSnapshot(): ScanCheckpoint | null {
+    if (!this.active || !this.snapshotBuilder) return null;
+    return this.snapshotBuilder();
+  }
+
+  start(request: ScanRequest, callbacks: ScanCallbacks, resumeFrom?: ScanCheckpoint): void {
+    if (this.active) return;
+    this.active = true;
+    this.isStopping = false;
+    this.gpuAbortFlag = false;
+
+    const startTime = performance.now();
+    const wallStart = Date.now();
+    const startedAtMillis = resumeFrom ? resumeFrom.startedAtMillis : wallStart;
+    const checkpointId = resumeFrom
+      ? resumeFrom.id
+      : `${wallStart}-${Math.random().toString(36).slice(2, 8)}`;
+
+    const profile = PERFORMANCE_PROFILES[request.mode];
+    const isRandom = request.strategy === 'RANDOM';
+    const isZeroOverlap = request.strategy === 'ZERO_OVERLAP';
+    const isRandomLike = isRandom || isZeroOverlap;
+    const strategyLabel = isZeroOverlap ? 'Zero-Overlap' : isRandom ? 'Random' : 'Linear';
+
+    const permutationSeedHex = isZeroOverlap
+      ? resumeFrom?.permutationSeedHex || generatePermutationSeedHex()
+      : undefined;
+
+    let slices: KeyRangeSlice[];
+    if (resumeFrom) {
+      const plan = buildResumeSlices(resumeFrom);
+      slices = plan.slices;
+    } else if (isZeroOverlap) {
+      const step = BigInt(request.workerCount);
+      slices = Array.from({ length: request.workerCount }, (_, workerIndex) => ({
+        workerIndex,
+        startKey: request.startKey,
+        endKey: request.endKey,
+        logicalBlockStart: BigInt(workerIndex),
+        logicalBlockStep: step,
+      }));
+    } else if (isRandom) {
+      slices = Array.from({ length: request.workerCount }, (_, workerIndex) => ({
+        workerIndex,
+        startKey: request.startKey,
+        endKey: request.endKey,
+      }));
+    } else {
+      slices = splitScanRange(request.startKey, request.endKey, request.workerCount);
+    }
+
+    const totalKeysDisplay = request.totalKeys.toString();
+    const baseKeysChecked = resumeFrom ? resumeFrom.keysChecked : 0;
+    const baseElapsedMillis = resumeFrom ? resumeFrom.elapsedMillis : 0;
+
+    let sessionKeysChecked = 0;
+    let completedWorkers = 0;
+    let settled = false;
+
+    const workerLocations: WorkerLiveLocation[] = slices.map((slice) => ({
+      workerIndex: slice.workerIndex,
+      currentHex: slice.startKey.toString(16),
+      anchorHex: slice.startKey.toString(16),
+      positionRatio: computeNormalizedPosition(slice.startKey, request.startKey, request.endKey),
+      keysChecked: 0,
+      sliceStartRatio: computeNormalizedPosition(slice.startKey, request.startKey, request.endKey),
+      sliceEndRatio: computeNormalizedPosition(slice.endKey, request.startKey, request.endKey),
+    }));
+
+    const workerCheckpoints: WorkerCheckpoint[] = slices.map((slice) => ({
+      workerIndex: slice.workerIndex,
+      sliceStartHex: slice.startKey.toString(16),
+      sliceEndHex: slice.endKey.toString(16),
+      nextCursorHex:
+        isZeroOverlap && slice.logicalBlockStart !== undefined
+          ? slice.logicalBlockStart.toString(16)
+          : slice.startKey.toString(16),
+      keysChecked: 0,
+    }));
+
+    const visitedBuckets =
+      resumeFrom && resumeFrom.visitedBuckets.length === KEYSPACE_MAP_BUCKETS
+        ? resumeFrom.visitedBuckets.map((n) => Math.max(0, Math.floor(n)))
+        : new Array<number>(KEYSPACE_MAP_BUCKETS).fill(0);
+
+    let visitedBucketsCount = visitedBuckets.reduce((acc, v) => (v > 0 ? acc + 1 : acc), 0);
+    const recentRandomJumps: RandomJumpSample[] = [];
+    let jumpSeq = 0;
+
+    const markBucketSpan = (fromKey: bigint, toKey: bigint) => {
+      const [b0, b1] = computeKeyspaceBucketRange(
+        fromKey,
+        toKey,
+        request.startKey,
+        request.endKey,
+        KEYSPACE_MAP_BUCKETS
+      );
+      for (let b = b0; b <= b1; b++) {
+        if (visitedBuckets[b] === 0) {
+          visitedBucketsCount++;
+        }
+        visitedBuckets[b]++;
+      }
+    };
+
+    const buildProgressSnapshot = () => {
+      const totalChecked = baseKeysChecked + sessionKeysChecked;
+      const checkedBig = BigInt(totalChecked);
+      if (isRandomLike) {
+        return {
+          totalChecked,
+          progressFraction: visitedBucketsCount / KEYSPACE_MAP_BUCKETS,
+          progressPercentLabel: formatExactProgressPercent(checkedBig, request.totalKeys),
+        };
+      }
+      return {
+        totalChecked,
+        progressFraction: computeBigIntProgressFraction(checkedBig, request.totalKeys),
+        progressPercentLabel: formatExactProgressPercent(checkedBig, request.totalKeys),
+      };
+    };
+
+    const createCheckpointSnapshot = (): ScanCheckpoint => {
+      const sessionElapsed = Math.max(0, Math.round(performance.now() - startTime));
+      return {
+        id: checkpointId,
+        savedAtMillis: Date.now(),
+        startedAtMillis,
+        label: request.label,
+        targetAddress: request.targetAddress,
+        startHex: request.startHexNormalized,
+        endHex: request.endHexNormalized,
+        mode: request.mode,
+        strategy: request.strategy,
+        workerCount: slices.length,
+        source: request.source,
+        keysChecked: baseKeysChecked + sessionKeysChecked,
+        elapsedMillis: baseElapsedMillis + sessionElapsed,
+        visitedBuckets: [...visitedBuckets],
+        visitedBucketsCount,
+        permutationSeedHex,
+        workerCheckpoints: workerCheckpoints.map((wc) => ({ ...wc })),
+      };
+    };
+
+    this.snapshotBuilder = createCheckpointSnapshot;
+
+    // Handle edge case where a resumed checkpoint had zero remaining slices
+    if (slices.length === 0) {
+      this.cleanup();
+      const snap = buildProgressSnapshot();
+      callbacks.onStateChange((prev) => ({
+        ...prev,
+        status: 'COMPLETED_NO_MATCH',
+        activeLabel: request.label,
+        targetAddress: request.targetAddress,
+        startHex: request.startHexNormalized,
+        endHex: request.endHexNormalized,
+        mode: request.mode,
+        strategy: request.strategy,
+        workerCount: request.workerCount,
+        keysChecked: snap.totalChecked,
+        totalKeysDisplay,
+        progressFraction: 1,
+        progressPercentLabel: '100.00%',
+        keysPerSecond: 0,
+        elapsedMillis: baseElapsedMillis,
+        statusMessage: 'Range complete · no match found',
+        matchResult: null,
+        workerLocations: [],
+        visitedBuckets: [...visitedBuckets],
+        visitedBucketsCount,
+        recentRandomJumps: [],
+      }));
+      callbacks.onCompleteRecord({
+        id: `${wallStart}-${Math.random().toString(36).slice(2, 8)}`,
+        timestampMillis: wallStart,
+        label: request.label,
+        targetAddress: request.targetAddress,
+        startHex: request.startHexNormalized,
+        endHex: request.endHexNormalized,
+        modeName: profile.displayName,
+        strategyName: strategyLabel,
+        workerCount: request.workerCount,
+        keysChecked: snap.totalChecked,
+        durationMillis: baseElapsedMillis,
+        outcome: 'COMPLETED_NO_MATCH',
+        source: request.source,
+        note: 'Resumed slice already complete',
+      });
+      return;
+    }
+
+    // Keep mobile/laptop awake at peak clock speed while scanning (best-effort)
+    try {
+      const navWithWakeLock = navigator as Navigator & {
+        wakeLock?: { request: (type: 'screen') => Promise<WakeLockSentinel> };
+      };
+      if (navWithWakeLock.wakeLock) {
+        void navWithWakeLock.wakeLock
+          .request('screen')
+          .then((sentinel) => {
+            if (this.active) {
+              this.wakeLock = sentinel;
+            } else {
+              void sentinel.release().catch(() => {});
+            }
+          })
+          .catch(() => {});
+      }
+    } catch {
+      // WakeLock not supported
+    }
+
+    const initialSnap = buildProgressSnapshot();
+    callbacks.onStateChange((prev) => ({
+      ...prev,
+      status: 'RUNNING',
+      activeLabel: request.label,
+      targetAddress: request.targetAddress,
+      startHex: request.startHexNormalized,
+      endHex: request.endHexNormalized,
+      mode: request.mode,
+      strategy: request.strategy,
+      workerCount: slices.length,
+      keysChecked: initialSnap.totalChecked,
+      totalKeysDisplay,
+      progressFraction: initialSnap.progressFraction,
+      progressPercentLabel: initialSnap.progressPercentLabel,
+      keysPerSecond: 0,
+      elapsedMillis: baseElapsedMillis,
+      statusMessage: resumeFrom
+        ? `Resumed ${strategyLabel} (${initialSnap.totalChecked.toLocaleString()} keys) · ${slices.length} worker(s)`
+        : `Running ${strategyLabel} on ${slices.length} worker(s) · ${profile.displayName}`,
+      matchResult: null,
+      workerLocations: workerLocations.map((w) => ({ ...w })),
+      visitedBuckets: [...visitedBuckets],
+      visitedBucketsCount,
+      recentRandomJumps: [],
+    }));
+
+    const finalize = (
+      outcome: ScanSessionState['status'],
+      statusMessage: string,
+      note: string,
+      matchedHex?: string
+    ) => {
+      if (settled) return;
+      settled = true;
+
+      const finalCheckpoint = outcome === 'STOPPED' ? createCheckpointSnapshot() : null;
+
+      this.cleanup();
+
+      const sessionElapsed = Math.max(1, Math.round(performance.now() - startTime));
+      const totalElapsed = baseElapsedMillis + sessionElapsed;
+      const rate = (sessionKeysChecked * 1000) / sessionElapsed;
+
+      let matchResult: ScanSessionState['matchResult'] = null;
+      if (outcome === 'MATCH_FOUND' && matchedHex) {
+        const scalar = BigInt(`0x${matchedHex}`);
+        const wifCompressed = deriveCompressedWif(scalar);
+        matchResult = {
+          address: request.targetAddress,
+          privateKeyHex: matchedHex,
+          wifCompressed,
+        };
+      }
+
+      const snap = buildProgressSnapshot();
+      const finalFraction =
+        outcome === 'MATCH_FOUND' && !isRandomLike
+          ? 1
+          : outcome === 'COMPLETED_NO_MATCH'
+            ? 1
+            : snap.progressFraction;
+
+      callbacks.onStateChange((prev) => ({
+        ...prev,
+        status: outcome,
+        keysChecked: snap.totalChecked,
+        progressFraction: finalFraction,
+        progressPercentLabel:
+          outcome === 'COMPLETED_NO_MATCH' ? '100.00%' : snap.progressPercentLabel,
+        keysPerSecond: rate,
+        elapsedMillis: totalElapsed,
+        lastSavedMillis: finalCheckpoint ? finalCheckpoint.savedAtMillis : prev.lastSavedMillis,
+        statusMessage,
+        matchResult,
+        workerLocations: workerLocations.map((w) => ({ ...w })),
+        visitedBuckets: [...visitedBuckets],
+        visitedBucketsCount,
+        recentRandomJumps: [...recentRandomJumps],
+      }));
+
+      if (finalCheckpoint && callbacks.onStoppedCheckpoint) {
+        callbacks.onStoppedCheckpoint(finalCheckpoint);
+      }
+
+      callbacks.onCompleteRecord({
+        id: `${wallStart}-${Math.random().toString(36).slice(2, 8)}`,
+        timestampMillis: wallStart,
+        label: request.label,
+        targetAddress: request.targetAddress,
+        startHex: request.startHexNormalized,
+        endHex: request.endHexNormalized,
+        modeName: profile.displayName,
+        strategyName: strategyLabel,
+        workerCount: slices.length,
+        keysChecked: snap.totalChecked,
+        durationMillis: totalElapsed,
+        outcome,
+        source: request.source,
+        note,
+      });
+    };
+
+    this.monitorTimer = window.setInterval(() => {
+      if (settled) return;
+      const sessionElapsed = Math.max(1, Math.round(performance.now() - startTime));
+      const totalElapsed = baseElapsedMillis + sessionElapsed;
+      const rate = (sessionKeysChecked * 1000) / sessionElapsed;
+      const snap = buildProgressSnapshot();
+      callbacks.onStateChange((prev) => ({
+        ...prev,
+        keysChecked: snap.totalChecked,
+        progressFraction: snap.progressFraction,
+        progressPercentLabel: snap.progressPercentLabel,
+        keysPerSecond: rate,
+        elapsedMillis: totalElapsed,
+        statusMessage: isRandomLike
+          ? `${strategyLabel} · ${visitedBucketsCount}/${KEYSPACE_MAP_BUCKETS} zones · ${Math.round(rate).toLocaleString()} keys/s`
+          : `Linear · ${snap.progressPercentLabel} · ${Math.round(rate).toLocaleString()} keys/s`,
+        workerLocations: workerLocations.map((w) => ({ ...w })),
+        visitedBuckets: [...visitedBuckets],
+        visitedBucketsCount,
+        recentRandomJumps: [...recentRandomJumps],
+      }));
+    }, 100);
+
+    // Optional WebGPU hardware co-processor loop for Zero-Overlap large blocks (scans tail blocks descending)
+    if (request.useWebGpu && isZeroOverlap && permutationSeedHex) {
+      void (async () => {
+        const blockSize = choosePermutationBlockSize(request.totalKeys);
+        const totalBlocks = computeTotalBlocks(request.totalKeys, blockSize);
+        const batchSpan = BigInt(GPU_THREAD_COUNT * GPU_KEYS_PER_THREAD);
+        if (totalBlocks <= BigInt(slices.length * 4) || blockSize < batchSpan) {
+          return;
+        }
+        const seed = BigInt(`0x${permutationSeedHex}`);
+        let tailIdx = totalBlocks - 1n;
+        const firstBounds = getPermutedBlockBounds(
+          request.startKey,
+          request.endKey,
+          blockSize,
+          totalBlocks,
+          tailIdx,
+          seed
+        );
+        const gpuSession = await createWebGpuSession(firstBounds.blockStart, request.targetHash160);
+        if (!gpuSession || settled || this.gpuAbortFlag) {
+          gpuSession?.destroy();
+          return;
+        }
+        try {
+          let cursorKey = firstBounds.blockStart;
+          while (!settled && !this.gpuAbortFlag && !this.isStopping && tailIdx > BigInt(slices.length * 2)) {
+            if (cursorKey + batchSpan - 1n > firstBounds.blockEnd) {
+              tailIdx -= 1n;
+              const nextBounds = getPermutedBlockBounds(
+                request.startKey,
+                request.endKey,
+                blockSize,
+                totalBlocks,
+                tailIdx,
+                seed
+              );
+              cursorKey = nextBounds.blockStart;
+              const nextGpu = await createWebGpuSession(cursorKey, request.targetHash160);
+              if (!nextGpu) break;
+              gpuSession.destroy();
+              // Hand off on next cycle cleanly
+              const res = await nextGpu.dispatchBatch(cursorKey);
+              nextGpu.destroy();
+              if (settled || this.gpuAbortFlag) break;
+              sessionKeysChecked += res.checked;
+              markBucketSpan(cursorKey, cursorKey + BigInt(res.checked - 1));
+              if (res.matchedKey !== null) {
+                finalize(
+                  'MATCH_FOUND',
+                  `Match found (WebGPU · ${strategyLabel}) — inspect inside this session`,
+                  `WebGPU verification match found`,
+                  res.matchedKey.toString(16).padStart(64, '0')
+                );
+                break;
+              }
+              cursorKey += batchSpan;
+              continue;
+            }
+            const res = await gpuSession.dispatchBatch(cursorKey);
+            if (settled || this.gpuAbortFlag) break;
+            sessionKeysChecked += res.checked;
+            markBucketSpan(cursorKey, cursorKey + BigInt(res.checked - 1));
+            if (res.matchedKey !== null) {
+              finalize(
+                'MATCH_FOUND',
+                `Match found (WebGPU · ${strategyLabel}) — inspect inside this session`,
+                `WebGPU verification match found`,
+                res.matchedKey.toString(16).padStart(64, '0')
+              );
+              break;
+            }
+            cursorKey += batchSpan;
+          }
+        } finally {
+          gpuSession.destroy();
+        }
+      })();
+    }
+
+    for (const slice of slices) {
+      const worker = new Worker(new URL('../workers/scanWorker.ts', import.meta.url), {
+        type: 'module',
+      });
+      this.workers.push(worker);
+
+      worker.onmessage = (event: MessageEvent<WorkerOutgoingMessage>) => {
+        if (settled) return;
+        const msg = event.data;
+
+        if (msg.type === 'PROGRESS') {
+          sessionKeysChecked += msg.deltaChecked;
+          const loc = workerLocations[msg.workerIndex];
+          const wc = workerCheckpoints[msg.workerIndex];
+          const curKey = BigInt(`0x${msg.currentHex}`);
+
+          if (loc) {
+            const ancKey = BigInt(`0x${msg.anchorHex}`);
+            const posRatio = computeNormalizedPosition(curKey, request.startKey, request.endKey);
+            loc.currentHex = msg.currentHex;
+            loc.anchorHex = msg.anchorHex;
+            loc.positionRatio = posRatio;
+            loc.keysChecked += msg.deltaChecked;
+
+            markBucketSpan(ancKey, curKey);
+
+            if (isRandomLike && msg.isNewAnchor) {
+              const ancRatio = computeNormalizedPosition(
+                ancKey,
+                request.startKey,
+                request.endKey
+              );
+              recentRandomJumps.unshift({
+                id: `${wallStart}-${jumpSeq++}`,
+                workerIndex: msg.workerIndex,
+                anchorHex: msg.anchorHex,
+                positionRatio: ancRatio,
+                timestampMillis: Date.now(),
+              });
+              if (recentRandomJumps.length > 8) {
+                recentRandomJumps.pop();
+              }
+            }
+          }
+
+          if (wc) {
+            wc.nextCursorHex =
+              isZeroOverlap && msg.completedLogicalBlockHex
+                ? msg.completedLogicalBlockHex
+                : (curKey + 1n).toString(16);
+            wc.keysChecked += msg.deltaChecked;
+          }
+          return;
+        }
+
+        if (msg.type === 'MATCH') {
+          sessionKeysChecked += msg.deltaChecked;
+          const loc = workerLocations[msg.workerIndex];
+          if (loc) {
+            const curKey = BigInt(`0x${msg.currentHex}`);
+            loc.currentHex = msg.currentHex;
+            loc.positionRatio = computeNormalizedPosition(
+              curKey,
+              request.startKey,
+              request.endKey
+            );
+            loc.keysChecked += msg.deltaChecked;
+            markBucketSpan(curKey, curKey);
+          }
+          const totalChecked = baseKeysChecked + sessionKeysChecked;
+          finalize(
+            'MATCH_FOUND',
+            `Match found (${strategyLabel}) — inspect or copy inside this session`,
+            `${strategyLabel} verification match found after ${totalChecked.toLocaleString()} keys`,
+            msg.privateKeyHex
+          );
+          return;
+        }
+
+        if (msg.type === 'DONE') {
+          sessionKeysChecked += msg.deltaChecked;
+          const loc = workerLocations[msg.workerIndex];
+          const wc = workerCheckpoints[msg.workerIndex];
+          const curKey = BigInt(`0x${msg.currentHex}`);
+
+          if (loc) {
+            loc.currentHex = msg.currentHex;
+            loc.positionRatio = computeNormalizedPosition(
+              curKey,
+              request.startKey,
+              request.endKey
+            );
+            loc.keysChecked += msg.deltaChecked;
+            markBucketSpan(slice.startKey, curKey);
+          }
+          if (wc) {
+            if (isZeroOverlap && msg.completedLogicalBlockHex) {
+              wc.nextCursorHex = msg.completedLogicalBlockHex;
+            } else {
+              const nextCursor = !isRandomLike && !this.isStopping ? slice.endKey + 1n : curKey + 1n;
+              wc.nextCursorHex = nextCursor.toString(16);
+            }
+            wc.keysChecked += msg.deltaChecked;
+          }
+
+          completedWorkers++;
+          if (completedWorkers >= slices.length) {
+            const totalChecked = baseKeysChecked + sessionKeysChecked;
+            if (this.isStopping) {
+              finalize(
+                'STOPPED',
+                `Scan stopped · ${totalChecked.toLocaleString()} keys checked (saved)`,
+                `Stopped by user (${strategyLabel})`
+              );
+            } else {
+              finalize(
+                'COMPLETED_NO_MATCH',
+                'Range complete · no match found',
+                'Range exhausted with no match'
+              );
+            }
+          }
+          return;
+        }
+
+        if (msg.type === 'ERROR') {
+          finalize('ERROR', `Error: ${msg.message}`, msg.message);
+        }
+      };
+
+      worker.onerror = (err) => {
+        if (!settled) {
+          finalize(
+            'ERROR',
+            `Worker error: ${err.message || 'Execution failed'}`,
+            err.message || 'Worker execution failed'
+          );
+        }
+      };
+
+      worker.postMessage({
+        type: 'START',
+        workerIndex: slice.workerIndex,
+        startHex: slice.startKey.toString(16),
+        endHex: slice.endKey.toString(16),
+        targetHash160: request.targetHash160,
+        strategy: request.strategy,
+        yieldEveryBatches: profile.yieldEveryBatches,
+        yieldMillis: profile.yieldMillis,
+        logicalBlockStartHex:
+          slice.logicalBlockStart !== undefined ? slice.logicalBlockStart.toString(16) : undefined,
+        logicalBlockStepHex:
+          slice.logicalBlockStep !== undefined ? slice.logicalBlockStep.toString(16) : undefined,
+        permutationSeedHex,
+      });
+    }
+  }
+
+  stop(): void {
+    if (!this.active) return;
+    this.isStopping = true;
+    this.gpuAbortFlag = true;
+    for (const worker of this.workers) {
+      worker.postMessage({ type: 'STOP' });
+    }
+  }
+
+  private cleanup(): void {
+    this.active = false;
+    this.gpuAbortFlag = true;
+    this.snapshotBuilder = null;
+    if (this.monitorTimer !== null) {
+      window.clearInterval(this.monitorTimer);
+      this.monitorTimer = null;
+    }
+    if (this.wakeLock) {
+      void this.wakeLock.release().catch(() => {});
+      this.wakeLock = null;
+    }
+    for (const worker of this.workers) {
+      worker.terminate();
+    }
+    this.workers = [];
+  }
+}
